@@ -357,6 +357,10 @@ VICTORY_BAKE_SOURCES_ONLY=
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Experimental: reuse immutable page-directory lookups across provably in-page offsets.
+# label: Reuse guest page lookups
+VICTORY_REUSE_GUEST_PAGES=0
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).

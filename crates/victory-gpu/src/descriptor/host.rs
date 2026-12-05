@@ -95,7 +95,38 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: Box<[Mutex<()>]>,
+    locks: MadeLocks,
+}
+
+// Keep independent hot stripes on different cache lines (including adjacent
+// line prefetch). Small heaps retain the original compact allocation.
+#[repr(align(128))]
+struct PaddedMadeLock(Mutex<()>);
+
+enum MadeLocks {
+    Compact(Box<[Mutex<()>]>),
+    Padded(Box<[PaddedMadeLock]>),
+}
+
+impl MadeLocks {
+    fn new(padded: bool) -> Self {
+        if padded {
+            Self::Padded(
+                (0..Made::LOCKS)
+                    .map(|_| PaddedMadeLock(Mutex::new(())))
+                    .collect(),
+            )
+        } else {
+            Self::Compact((0..Made::LOCKS).map(|_| Mutex::new(())).collect())
+        }
+    }
+
+    fn at(&self, stripe: usize) -> &Mutex<()> {
+        match self {
+            Self::Compact(locks) => &locks[stripe],
+            Self::Padded(locks) => &locks[stripe].0,
+        }
+    }
 }
 
 impl Made {
@@ -106,7 +137,7 @@ impl Made {
         keys.resize_with(count, Default::default);
         Made {
             keys,
-            locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect(),
+            locks: MadeLocks::new(count >= Self::LOCKS),
         }
     }
 
@@ -116,7 +147,7 @@ impl Made {
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks.at(lock).lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -5548,6 +5579,151 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn made_lock_padding_preserves_stripes_and_small_heap_layout() {
+        let small = Made::new(2048);
+        let large = Made::new(Made::LOCKS);
+        assert!(matches!(&small.locks, MadeLocks::Compact(_)));
+        assert!(matches!(&large.locks, MadeLocks::Padded(_)));
+        assert_eq!(std::mem::size_of::<PaddedMadeLock>(), 128);
+        for i in 0..Made::LOCKS - 1 {
+            let a = large.locks.at(i) as *const _ as usize;
+            let b = large.locks.at(i + 1) as *const _ as usize;
+            assert_eq!(a % 128, 0);
+            assert_eq!(b - a, 128);
+        }
+        // Identical descriptor indices still use the same stripe.
+        for index in [0u32, 1, 2047, 16383, 65535, u32::MAX] {
+            let stripe = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
+            let held = large.lock(index);
+            assert!(matches!(
+                large.locks.at(stripe).try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn made_lock_padding_serializes_concurrent_updates() {
+        for padded in [false, true] {
+            let mut made = Made::new(1);
+            made.locks = MadeLocks::new(padded);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let made = &made;
+                    scope.spawn(move || {
+                        for _ in 0..1000 {
+                            let _held = made.lock(0);
+                            made.set(0, made.get(0).unwrap() + 1);
+                        }
+                    });
+                }
+            });
+            assert_eq!(made.get(0), Some(4000));
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic CPU timing audit"]
+    fn made_lock_padding_benchmark() {
+        use std::{hint::black_box, sync::Barrier, time::Instant};
+
+        let workers = std::thread::available_parallelism().unwrap().get().min(8);
+        assert!(workers >= 2, "requires at least two logical CPUs");
+        let run = |locks: &MadeLocks, spread: bool| {
+            let ready = Barrier::new(workers + 1);
+            let mut start = Instant::now();
+            std::thread::scope(|scope| {
+                for worker in 0..workers {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        let stripe = if spread { worker * 128 } else { worker };
+                        let lock = locks.at(stripe);
+                        ready.wait();
+                        for _ in 0..250_000 {
+                            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            black_box(&held);
+                        }
+                    });
+                }
+                start = Instant::now();
+                ready.wait();
+            });
+            start.elapsed().as_nanos()
+        };
+        let compact = MadeLocks::new(false);
+        let padded = MadeLocks::new(true);
+        for spread in [false, true] {
+            run(&compact, spread);
+            run(&padded, spread);
+            for block in 0..6 {
+                let order = if block % 2 == 0 {
+                    [false, true, true, false]
+                } else {
+                    [true, false, false, true]
+                };
+                let times = order.map(|p| run(if p { &padded } else { &compact }, spread));
+                println!("MADE_TIMES workers={workers} spread={spread} block={block} order={order:?} ns={times:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "native hashed descriptor lock timing"]
+    fn made_lock_hashed_benchmark() {
+        use std::{sync::Barrier, time::Instant};
+
+        const SLOTS: usize = 1 << 20;
+        const OPS: usize = 100_000;
+        let maximum = std::thread::available_parallelism().unwrap().get().min(8);
+        let mut compact = Made::new(SLOTS);
+        compact.locks = MadeLocks::new(false);
+        let padded = Made::new(SLOTS);
+        let run = |made: &Made, workers: usize, interleaved: bool| {
+            let ready = Barrier::new(workers + 1);
+            let mut start = Instant::now();
+            std::thread::scope(|scope| {
+                for worker in 0..workers {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        ready.wait();
+                        for i in 0..OPS {
+                            let index = if interleaved { i * workers + worker }
+                                else { worker * (SLOTS / workers) + i };
+                            let index = index as u32;
+                            let _held = made.lock(index);
+                            made.set(index, i as u64 + 1);
+                        }
+                    });
+                }
+                start = Instant::now();
+                ready.wait();
+            });
+            let elapsed = start.elapsed().as_nanos();
+            for worker in 0..workers {
+                for i in [0, OPS / 2, OPS - 1] {
+                    let index = if interleaved { i * workers + worker }
+                        else { worker * (SLOTS / workers) + i };
+                    assert_eq!(made.get(index as u32), Some(i as u64 + 1));
+                }
+            }
+            elapsed
+        };
+        for workers in [1, 2, 4, 8].into_iter().filter(|&n| n <= maximum) {
+            for interleaved in [false, true] {
+                run(&compact, workers, interleaved);
+                run(&padded, workers, interleaved);
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [false, true, true, false] }
+                        else { [true, false, false, true] };
+                    let times = order.map(|p| run(if p { &padded } else { &compact }, workers, interleaved));
+                    println!("MADE_HASHED_BENCH workers={workers} interleaved={interleaved} block={block} order={order:?} ns={times:?}");
+                }
+            }
+        }
+    }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in

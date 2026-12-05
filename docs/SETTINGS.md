@@ -24,6 +24,7 @@ choices or the accepted range.
 | Setting | Default | Values | Effect |
 |---|---|---|---|
 | `VICTORY_FSR_4K` | unset | quality, balanced, performance | FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size. **Requires `CONSOLE=series-x` and `./setup.sh fsr4`** |
+| `VICTORY_FSR_PROVIDER` | unset | 3.1 | Use the analytic FSR 3.1 upscaler even where the FSR 4.1 network is offered. On an RX 6700 XT (RDNA 2, no matrix units) it measured about +7% fps (25.2 vs 23.5 at 5120x1440 from a 1706x480 render), with a softer image |
 | `VICTORY_FSR_HOST` | unset | 0, 1 | FSR 4 for the title's own upscaling at its own sizes, any profile (`CONSOLE=series-s`: 720p to 1080p). **Requires `./setup.sh fsr4`** |
 | `VICTORY_FSR_AUTO_EXPOSURE` | unset | 0 | `0`: the host upscaler without its own exposure, which the title asks for. With FSR 4's INT8 build (RDNA 3) the shade otherwise comes out at about half its brightness. Only the title's own temporal upscaling (`VICTORY_FSR_4K`, `VICTORY_FSR_HOST`), not frame generation. Other values are ignored with a warning |
 | `VICTORY_FSR_PRE_EXPOSURE` | unset | a number above 0 | The pre-exposure each upscaling tells the host in place of the title's 1; the picture keeps its level. With FSR 4 INT8, `0.25` and `VICTORY_FSR_AUTO_EXPOSURE=0` give the shade as without FSR (measured without frame generation; with it, some runs still come out dark). Only the title's own temporal upscaling. `0`, negative or non-numbers are ignored with a warning and the title's value is kept |
@@ -66,6 +67,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_RESIDENCY_STICKY` | unset | 0, 1 | Stops pages going to the card only to come back when the CPU touches them: a pool (not write-combined) whose recent promotions mostly came back sends only its 16 hottest pages a pass until that falls under a quarter, a page a touch brought down waits 10 s before it goes up again, and at most 64 pages go down for a touch a pass. Paging (AMD with this repo's Mesa) only |
 | `VICTORY_KICK_SPLIT` | unset | 0, 32, 64, 128 (pages) | Sends a paging pass's moves to the driver in chunks of at most so many 64 KiB pages instead of all at once, so no single move holds the card's page tables for long. Paging only |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
+| `VICTORY_REUSE_GUEST_PAGES` | `0` | 0, 1 | Opt in to reusing immutable guest page-directory lookups across provably in-page offsets. Fault reporting and payload accesses keep their original ordering. |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
 | `VICTORY_GEOMETRY_ON_CARD` | unset | 1, views | Copies each buffer the title places from its streaming heap (vertex, index, meshlet and instance data, final once placed) once into card memory and points the card at the copy; the title's CPU keeps its own bytes. `views`: the root views the title sets from a buffer's CPU address keep reading it over the bus. Refuses, and says so, on any build but Series X 1.0.2.1. Counts in the `stats: geometry on card` line. Off by default |
 | `VICTORY_GEOMETRY_ON_CARD_MB` | `1024` | 128 and up | Card memory for those copies at most, in MiB (taken 128 at a time, within the card's room for title memory) |
@@ -167,6 +169,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
+| `VICTORY_METER_OCCLUDED=1` | The frame meter also counts frames the swap chain did not show because the window is covered, for timing runs behind other windows. Off by default |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |

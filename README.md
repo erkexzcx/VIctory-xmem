@@ -82,6 +82,13 @@ It fits in 16 GB, but tightly:
 - Frame generation and ray tracing add to memory use: turn them off first when
   it is too tight.
 
+### SteamOS game mode
+
+Launching from a Steam library shortcut in game mode needs Steam's Vulkan and
+overlay environment cleaned out, and the display left as Steam passes it, or the
+swap chain never builds — the window stays black with audio playing. Steps and an
+example wrapper: [docs/STEAMOS.md](docs/STEAMOS.md).
+
 ## Configuration
 
 Put settings in `run.conf`, or after the mode:
