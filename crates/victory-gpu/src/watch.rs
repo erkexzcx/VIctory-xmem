@@ -2684,6 +2684,7 @@ pub fn stream_completed(at: usize, len: usize) {
     }
     writing(at, len);
     crate::inplace::texture_write(at, len, "storage");
+    crate::um::residency::streamed(at, len);
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`

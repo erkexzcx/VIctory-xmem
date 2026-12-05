@@ -349,6 +349,11 @@ struct Paged {
     /// [`gate_for`]'s state, and since when (`host::now_ms`, 0 not gated).
     gated: AtomicBool,
     gated_since: AtomicU64,
+    /// Pages our own reads went through ([`read_through`]): texture refreshes
+    /// and copies of buffers read them again later, and a read of one on the
+    /// card goes at the bus's ~100 MB/s. They stay off the moves of `seen`
+    /// pages.
+    ours: Box<[AtomicBool]>,
 }
 
 impl Paged {
@@ -429,6 +434,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         recent_backs: AtomicU64::new(0),
         gated: AtomicBool::new(false),
         gated_since: AtomicU64::new(0),
+        ours: (0..pages).map(|_| AtomicBool::new(false)).collect(),
     });
     if card {
         UP_FROM[OPENED as usize].fetch_add(pages as u64, Ordering::Relaxed);
@@ -666,11 +672,75 @@ pub(crate) fn read_through(at: usize, len: usize) {
         let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
             continue;
         };
+        if !paged.ours[index].load(Ordering::Relaxed) {
+            paged.ours[index].store(true, Ordering::Relaxed);
+        }
         if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
             && paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel) & TOUCHED == 0
         {
             touched_back(paged, index);
         }
+    }
+}
+
+/// When each page was last streamed into (`crate::host::now_ms`, plus one so
+/// that 0 is never). The processor reads a streamed texture right after it
+/// lands (its first refresh), and from then on its pages are ours
+/// ([`read_through`]); streamed buffers that only the card reads are not.
+/// So the seen moves leave a page streamed into in the last [`fresh_for`]
+/// alone, and a streamed page on the card goes down at the next wave.
+static STREAMED: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
+
+/// How long a streamed page stays off the seen moves:
+/// `VICTORY_PAGES_STREAM_FRESH` in ms, 0 for never; 5 s unset.
+fn fresh_for() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_PAGES_STREAM_FRESH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5_000)
+    })
+}
+
+/// `[at, at + len)` was just streamed into (`crate::watch::stream_completed`).
+pub(crate) fn streamed(at: usize, len: usize) {
+    if len == 0
+        || !seen_moves()
+        || fresh_for() == 0
+        || !ACTIVE.load(Ordering::Relaxed)
+        || at >= SPACE.1
+    {
+        return;
+    }
+    let end = at.saturating_add(len).min(SPACE.1);
+    let now = (crate::host::now_ms() + 1) as u32;
+    let mut held: Option<(usize, Arc<Paged>)> = None;
+    for page in at >> 16..end.div_ceil(K64) {
+        if page >= PAGES {
+            break;
+        }
+        STREAMED[page].store(now, Ordering::Relaxed);
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        if held.as_ref().is_none_or(|(of, _)| *of != id) {
+            held = pool(id).map(|paged| (id, paged));
+        }
+        let Some((_, paged)) = held.as_ref().filter(|(_, p)| index < p.pages()) else {
+            continue;
+        };
+        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
+            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
+    }
+}
+
+fn streamed_lately(paged: &Paged, index: usize, now_ms: u64) -> bool {
+    let page = (paged.window + index * K64) >> 16;
+    page < PAGES && {
+        let at = u64::from(STREAMED[page].load(Ordering::Relaxed));
+        at != 0 && now_ms.saturating_sub(at) < fresh_for()
     }
 }
 
@@ -891,6 +961,8 @@ fn tick(ticks: u64, budget: &mut usize) {
                     && seen.len() < *budget
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
+                    && !paged.ours[index].load(Ordering::Relaxed)
+                    && !streamed_lately(paged, index, now_ms)
                     && seen_untouched(paged, index)
                 {
                     if gated {
