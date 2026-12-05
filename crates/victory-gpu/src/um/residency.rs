@@ -901,11 +901,11 @@ fn tick(ticks: u64, budget: &mut usize) {
     let mut retires = RETIRES;
     let sticky = sticky();
     let now_ms = crate::host::now_ms() + 1;
-    let decay = ticks.is_multiple_of((STICKY_DECAY_MS / TICK.as_millis() as u64).max(1));
+    let sticky_decay = ticks.is_multiple_of((STICKY_DECAY_MS / TICK.as_millis() as u64).max(1));
     let mut probes: Vec<Move> = Vec::new();
     for (id, paged) in active() {
         let combined = paged.combined.load(Ordering::Relaxed);
-        if decay {
+        if sticky_decay {
             for recent in [&paged.recent_ups, &paged.recent_backs] {
                 let n = recent.load(Ordering::Relaxed);
                 if n != 0 {
