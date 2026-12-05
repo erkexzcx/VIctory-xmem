@@ -409,6 +409,13 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
+    let splits = SPLITS.swap(0, Ordering::Relaxed);
+    if splits != 0 {
+        tracing::info!(
+            "indirect draw batches opened anew after a compute write per frame: {:.1}",
+            splits as f64 / frames
+        );
+    }
     let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
     if ranges.is_empty() {
         return;
@@ -444,6 +451,35 @@ struct Batch {
     scratch: ID3D12Resource,
     wrote: u8,
 }
+
+/// `VICTORY_INDIRECT_SPLIT_AFTER_WRITE` (default on; `0` turns it off): a
+/// draw record asked for after a compute write is clamped in a batch of its
+/// own, opened after a wait for that write ([`State::batched`], #523). `0`:
+/// the open batch serves it until the title's barrier, as before.
+fn split_after_write() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_INDIRECT_SPLIT_AFTER_WRITE").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!(
+                "indirect draw batches are not split after a compute write (VICTORY_INDIRECT_SPLIT_AFTER_WRITE=0)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a record of `kind` opens a new batch when the open one's
+/// `wrote` says what was recorded since it opened ([`split_after_write`]):
+/// draws (0, 1) and mesh dispatches (10) after a compute shader that writes
+/// buffers; dispatches (2) never.
+fn splits_after(kind: u32, wrote: u8) -> bool {
+    kind != 2 && wrote & crate::waits::COMPUTE != 0
+}
+
+/// Batches opened anew for a draw record after a compute write
+/// ([`split_after_write`]), since the last line.
+static SPLITS: AtomicU64 = AtomicU64::new(0);
 
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
@@ -5615,14 +5651,33 @@ impl State {
             self.batch = None;
         }
         let (id, offset) = (args.source(), args.offset(arguments));
+        // A draw record (kinds 0, 1 and 10) asked for after a compute shader
+        // that writes buffers was recorded is not the one the open batch
+        // clamped: the title culls, then draws, several times over the same
+        // argument buffer, and a later group's draws read counts clamped
+        // before its own cull ran (#523: vehicle bodies missing or solid
+        // black). A new batch, after a wait for those writes.
+        // (Dispatches, kind 2, as before: re-batching them cost ~30 %.)
+        let split = split_after_write()
+            && splits_after(kind, self.batch.as_ref().map_or(0, |b| b.wrote));
+        if split {
+            self.batch = None;
+            SPLITS.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
+        // The new batch's pass reads what those shaders wrote: they finish
+        // first (named barriers: `open_batch`'s wait).
+        if split && list.list.precise().is_none() {
+            // SAFETY: an open list.
+            unsafe { list.list.barriers(&[crate::indirect::uav_barrier()]) };
+        }
         let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), split)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -6441,7 +6496,21 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{splits_after, staging_budget_per_frame};
+
+    #[test]
+    fn a_draw_after_a_compute_write_opens_a_new_batch() {
+        use crate::waits::{COMPUTE, DRAWS};
+        // #523: draws and mesh dispatches after a compute write.
+        for kind in [0, 1, 10] {
+            assert!(splits_after(kind, COMPUTE), "{kind}");
+            assert!(splits_after(kind, COMPUTE | DRAWS), "{kind}");
+            assert!(!splits_after(kind, 0), "{kind}");
+            assert!(!splits_after(kind, DRAWS), "{kind}");
+        }
+        // Dispatches stay in the open batch.
+        assert!(!splits_after(2, COMPUTE));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
