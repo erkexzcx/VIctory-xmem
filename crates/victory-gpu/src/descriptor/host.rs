@@ -350,6 +350,12 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+/// The slices [`neutral`] has, for a 2D array's view: one slice would leave
+/// every slice after the first reading zeros (a null), which a title's colour
+/// transforms turn green (issue 37). More than any view observed (4095 in
+/// the log, 64 in the resource); a load past it is still a zero.
+const NEUTRAL_SLICES: u32 = 256;
+
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
@@ -374,7 +380,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                             Width: 1,
                             Height: 1,
-                            DepthOrArraySize: 1,
+                            DepthOrArraySize: NEUTRAL_SLICES as u16,
                             MipLevels: 1,
                             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                             SampleDesc: DXGI_SAMPLE_DESC {
@@ -401,13 +407,6 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 let list: ID3D12GraphicsCommandList = device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
                     .ok()?;
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&made),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
-                    },
-                };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -425,7 +424,16 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                         PlacedFootprint: footprint,
                     },
                 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                for slice in 0..NEUTRAL_SLICES {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&made),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: slice,
+                        },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                }
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
@@ -440,11 +448,44 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Whether a view in `format` reads as colour, which [`neutral`]'s grey
+/// stands in for. Integer views read the grey bytes as an integer (a
+/// garbage value where a null gave zero, which a title may use as an index
+/// or a mask), and depth/stencil views are compared against a reference
+/// rather than sampled as colour (the devices disagree on what a grey
+/// RGBA8 comparison gives), so both keep their null.
+fn neutral_format(format: u32) -> bool {
+    use crate::resource::{DEPTH_FORMATS, pc_format};
+    let format = pc_format(format);
+    // The depth plane of the console's 16-bit depth-stencil formats (118-120
+    // become 45-47) and the R24G8 family's planes.
+    const DEPTH_VIEWS: [u32; 10] = [19, 20, 21, 22, 40, 44, 45, 46, 47, 55];
+    if DEPTH_FORMATS.iter().any(|&(typed, _)| typed == format) || DEPTH_VIEWS.contains(&format) {
+        return false;
+    }
+    // DXGI's *_UINT and *_SINT formats: 22 and 47 are stencil planes.
+    !matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52
+            | 57 | 59 | 62 | 64
+    )
+}
+
 /// Binds [`neutral`] at `at` as a 2D texture's view or an array's, the
-/// dimensions it has; false: it is no such view, and nothing is written.
-fn neutral_at(dimension: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+/// dimensions it has, if `format` reads as colour (and it is not a depth
+/// texture's: `depth`); false: nothing is written.
+fn neutral_at(
+    format: u32,
+    dimension: u32,
+    array_size: u32,
+    depth: bool,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
+    if depth || !neutral_format(format) {
+        return false;
+    }
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -464,7 +505,7 @@ fn neutral_at(dimension: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
                     MipLevels: 1,
-                    ArraySize: 1,
+                    ArraySize: array_size.clamp(1, NEUTRAL_SLICES),
                     ..Default::default()
                 },
             },
@@ -485,12 +526,19 @@ fn neutral_at(dimension: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (format, dimension, array_size, depth) = match view {
+        View::Shader(r, Some(desc)) => (
+            desc[0],
+            desc[1],
+            desc[7],
+            crate::resource::is_depth(*r as crate::object::This),
+        ),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            (desc[0], desc[1], desc[7], resource[12] & 2 != 0)
+        }
+        _ => (0, 0, 0, false),
     };
-    if neutral_at(dimension, at) {
+    if neutral_at(format, dimension, array_size, depth, at) {
         return neutral().cloned();
     }
     null_for(view, at);
@@ -4953,7 +5001,7 @@ fn unmade_shader_texture(
         tracing::warn!(
             address = format_args!("{memory:#x}"),
             times,
-            "placed shader texture view the host could not make (null, reads as zeros): resource {resource:?}, view {desc:?}"
+            "placed shader texture view the host could not make (a null: reads zeros, or the neutral texture for a 2D colour view): resource {resource:?}, view {desc:?}"
         );
     }
     None
@@ -5004,9 +5052,9 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, own_mips: u3
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Slots unmade because their memory was found to be another texture's
-/// ([`HostHeap::unmake`]), since the start, that show the neutral texture
-/// until their new view is made (the others: a null of their kind).
+/// Slots unmade because their memory was found to be another texture's or
+/// gone ([`HostHeap::unmake`]), since the start, that show the neutral
+/// texture until their new view is made (the others: a null of their kind).
 pub(crate) static UNMADE_NEUTRAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -5281,15 +5329,16 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // cubes), not always 2D. One a shader reads as a 2D texture's (or an
         // array's) is shown as the neutral texture instead: zeros decode as
         // green in the title's own colour transforms.
-        View::Shader(_, Some(desc)) => {
-            if neutral_at(desc[1], at) {
+        View::Shader(r, Some(desc)) => {
+            let depth = crate::resource::is_depth(*r as crate::object::This);
+            if neutral_at(desc[0], desc[1], desc[7], depth, at) {
                 NULL_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
             return null_like(desc, at);
         }
-        View::Placed(false, _, desc) => {
-            if neutral_at(desc[1], at) {
+        View::Placed(false, resource, desc) => {
+            if neutral_at(desc[0], desc[1], desc[7], resource[12] & 2 != 0, at) {
                 NULL_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
@@ -5512,15 +5561,32 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 8) else {
             return;
         };
-        let view = |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
+        // Format, dimension, then mips, slices (64: an array's), plane.
+        let view = |format, dimension| {
+            View::Shader(0, Some([format, dimension, 5768, 0, 0, 1, 0, 64, 0, 0]))
+        };
         let neutral = NULL_NEUTRAL.load(Relaxed);
-        null_for(&view(4), heap.cpu(0));
-        null_for(&view(5), heap.cpu(1));
+        null_for(&view(98, 4), heap.cpu(0));
+        null_for(&view(98, 5), heap.cpu(1));
         assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
         // (A 3D texture's and a cube's stay null; so do buffers'.)
-        null_for(&view(8), heap.cpu(2));
-        null_for(&view(9), heap.cpu(3));
-        null_for(&view(1), heap.cpu(4));
+        null_for(&view(98, 8), heap.cpu(2));
+        null_for(&view(98, 9), heap.cpu(3));
+        null_for(&view(98, 1), heap.cpu(4));
+        assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
+        // An integer view reads the grey bytes as an integer, and a depth
+        // format's is compared, not sampled: both keep their null.
+        null_for(&view(42, 4), heap.cpu(5));
+        null_for(&view(40, 4), heap.cpu(6));
+        // A depth texture named by its resource, in a colour format's view.
+        let mut depth = [0u32; 14];
+        (depth[0], depth[12]) = (3, 2);
+        let placed = View::Placed(
+            false,
+            depth,
+            [98, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        null_for(&placed, heap.cpu(7));
         assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());

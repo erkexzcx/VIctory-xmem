@@ -7962,7 +7962,7 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
             tracing::info!(
-                "texture slots shown the neutral texture while their view is not made, since the start: {} unmade as their memory was another texture's, {} whose null view the host would have written",
+                "texture slots shown the neutral texture while their view is not made, since the start: {} unmade (memory another texture's, or gone), {} whose null view the host would have written",
                 crate::descriptor::host::UNMADE_NEUTRAL.load(Ordering::Relaxed),
                 crate::descriptor::host::NULL_NEUTRAL.load(Ordering::Relaxed)
             );
