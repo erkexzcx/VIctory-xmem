@@ -330,24 +330,123 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 fn sweep() {
-    // The in-place probe and census, if asked for.
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    sweep_steps(false);
+}
+
+/// The sweep's steps, each once a second. Taken together they held the
+/// submitting thread 25-47 ms at once in a busy scene (a timeline of the
+/// dec3 build, a frame of that every second); one at a time, a fifth of a
+/// second apart, a frame waits for one step at most. `all`: every step
+/// that is due at once (after a drain made for them, `VICTORY_SWEEP_SETTLE=1`).
+fn sweep_steps(all: bool) {
+    const STEPS: usize = 5;
+    const NAMES: [&str; STEPS] = [
+        "sweep: the pools' room",
+        "sweep: the pipeline library",
+        "sweep: host copies of windows",
+        "sweep: staging buffers of textures",
+        "sweep: host copies of textures",
+    ];
+    static LAST: [std::sync::atomic::AtomicU64; STEPS] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; STEPS];
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
+    let spaced = 1000 / STEPS as u64;
+    // A look at the textures for the card's memory spread over looks
+    // (`resource::lap_open`) goes on at every other turn until it is done.
+    static LAP_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !all
+        && crate::resource::lap_open()
+        && now >= STEP_AT.load(Ordering::Relaxed) + spaced
+        && !LAP_TURN.fetch_xor(true, Ordering::Relaxed)
     {
+        STEP_AT.store(now, Ordering::Relaxed);
+        // The rotation's own turn for this step counts from here too, so
+        // that it does not look again a fifth of a second later.
+        LAST[STEPS - 1].store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[STEPS - 1]);
+        crate::resource::let_go_idle();
+        sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
         return;
     }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    // After a drain made for the sweep (`all`) an open lap is carried to
+    // its end at once: the card waits anyway, and a slice per drain (one
+    // every 1.5 s) would leave textures unlet go for minutes. Bounded, in
+    // case the members keep coming.
+    if all && crate::resource::lap_open() {
+        LAST[STEPS - 1].store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[STEPS - 1]);
+        for _ in 0..64 {
+            crate::resource::let_go_idle();
+            if !crate::resource::lap_open() {
+                break;
+            }
+        }
+        sweep_step_timed(NAMES[STEPS - 1], began.elapsed());
+    }
+    for _ in 0..STEPS {
+        let step = NEXT.load(Ordering::Relaxed) % STEPS;
+        let last = LAST[step].load(Ordering::Relaxed);
+        // Each step once a second, and (unless `all`) one step per a fifth
+        // of a second, so that two never fall on one submission.
+        if now < last + 1000 || (!all && now < STEP_AT.load(Ordering::Relaxed) + spaced) {
+            return;
+        }
+        if LAST[step]
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        NEXT.store(step + 1, Ordering::Relaxed);
+        STEP_AT.store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[step]);
+        match step {
+            0 => {
+                // The in-place probe and census, if asked for.
+                #[cfg(feature = "diagnostics")]
+                crate::book::check();
+                crate::pool::room(host().and_then(|h| h.video_memory()));
+            }
+            1 => crate::pipeline::trim_library(),
+            2 => crate::shadow::let_go_idle(),
+            3 => crate::texture::let_go_idle(),
+            _ => crate::resource::let_go_idle(),
+        }
+        sweep_step_timed(NAMES[step], began.elapsed());
+        if !all {
+            return;
+        }
+    }
+}
+
+/// A sweep step of 5 ms or more gets a line (at most 1,000 of them), to
+/// find which one holds the submitting thread.
+fn sweep_step_timed(name: &str, took: std::time::Duration) {
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = took.as_secs_f64() * 1000.0;
+    if ms >= 5.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 1000 {
+        tracing::info!(step = name, ms = crate::two(ms), "a long sweep step");
+    }
+}
+
+/// `VICTORY_SWEEP_SETTLE=1`: with submissions sent ahead, the sweep waits for
+/// a moment with nothing in the air, made by draining the card every 1.5 s
+/// (the old way). Off: it runs behind flights, as all it lets go of is
+/// retired.
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_SWEEP_SETTLE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("the sweep drains the card behind flights (VICTORY_SWEEP_SETTLE=1)");
+        }
+        on
+    })
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -4513,14 +4612,22 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if !behind || !sweep_settles() {
+            // Behind flights as well: all the sweep lets go of goes by
+            // `retire` (shadow windows, host copies, the pools' blocks), which
+            // waits for every submission begun or in the line to finish, and
+            // a staging buffer goes only when no list holds it. Nothing it
+            // frees can be read by a flight, so no moment with nothing in
+            // the air is needed (`sweep` keeps itself to once a second).
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+            // with nothing in the air: one is made for the sweep
+            // (`VICTORY_SWEEP_SETTLE=1`). The card drains: 42 ms of waiting
+            // every 1.5 s at 30 fps with frame generation (dec3 run).
             self.settle(WHY_SYNC);
-            sweep();
+            sweep_steps(true);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         stage.next("submit: gathering what to ask about");
@@ -10360,6 +10467,18 @@ mod batch {
     }
 }
 
+/// How many long frames get a line (`VICTORY_LONG_FRAMES`, 50,000 by
+/// default: hours of play at two a second; 5,000 ran out 20 minutes in).
+fn long_frames_told() -> u64 {
+    static TOLD_MOST: OnceLock<u64> = OnceLock::new();
+    *TOLD_MOST.get_or_init(|| {
+        std::env::var("VICTORY_LONG_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(50_000)
+    })
+}
+
 /// A frame that took 50 ms or more from the present before it, with what
 /// its own time went to (counters the second's line takes and clears are
 /// read here as they stand: a frame across that take shows less): to find
@@ -10379,7 +10498,7 @@ fn long_frame() {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, before)) = last.replace((now, counts)) {
         let ms = now.duration_since(at).as_secs_f64() * 1000.0;
-        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 5000 {
+        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < long_frames_told() {
             let d: Vec<u64> = counts
                 .iter()
                 .zip(before)
