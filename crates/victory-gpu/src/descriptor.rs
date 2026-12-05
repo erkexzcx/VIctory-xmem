@@ -727,6 +727,13 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Whether canonical record `key` is an inline `PLACED` view at `address`.
+#[cfg(any(windows, test))]
+pub(crate) fn is_placed_key_at(key: u64, address: u64) -> bool {
+    let kind = ((key >> 32) as u32) >> KIND_SHIFT;
+    kind == PLACED && (key & ((1u64 << PLACED_ADDRESS_BITS) - 1)) == address
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -986,6 +993,64 @@ pub(crate) fn texture_made(resource: usize) {
         .push(resource);
 }
 
+/// Pending descriptor refreshes/invalidations drained in [`make_waiting`]
+/// before submission when no `HostHeap` slot lock is held.
+#[cfg(any(windows, test))]
+static REPLACED_TEXTURES: std::sync::Mutex<Vec<(usize, u64, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Queues a descriptor rebuild (`remake == true`) or invalidation
+/// (`remake == false`) to run in [`make_waiting`] before submission when no
+/// descriptor slot lock is held.
+#[cfg(any(windows, test))]
+pub(crate) fn queue_texture_replaced(resource: usize, start: u64, remake: bool) {
+    let mut pending = REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = pending.iter_mut().find(|entry| entry.0 == resource) {
+        existing.1 = start;
+        existing.2 = remake;
+    } else {
+        pending.push((resource, start, remake));
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn take_replaced_textures() -> Vec<(usize, u64, bool)> {
+    std::mem::take(&mut *REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+pub(crate) static REPLACED_TEXTURES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Refreshes (`remake == true`) or invalidates (`remake == false`) every
+/// already-mirrored host descriptor slot for `resource` (canonical object
+/// views and placed views at `start`) after its host allocation changed.
+///
+/// Callers must NOT hold `resource`'s `made` lock or any `HostHeap` slot lock.
+#[cfg(windows)]
+fn texture_replaced(resource: usize, start: u64, remake: bool) {
+    let entries: Vec<(u32, u32)> = {
+        let views = views_read();
+        views
+            .by_resource
+            .get(&resource)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| {
+                let (view, generation) = &views.list[i as usize];
+                (views.index.get(view) == Some(&i) && view.resources().contains(&resource))
+                    .then_some((i, *generation))
+            })
+            .collect()
+    };
+    crate::records::refresh_texture(&entries, start, remake);
+    if start != 0 {
+        crate::descriptor::host::moved(vec![start]);
+    }
+    if remake {
+        texture_made(resource);
+    }
+}
+
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 #[cfg(windows)]
@@ -1016,6 +1081,9 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
+    for (resource, start, remake) in take_replaced_textures() {
+        texture_replaced(resource, start, remake);
+    }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
         let handles = WAITING
@@ -1188,10 +1256,16 @@ pub(crate) fn view_of(i: u32, generation: u32) -> Option<View> {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
+    {
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource);
+        REPLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| entry.0 != resource);
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1854,5 +1928,34 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn placed_key_matches_only_inline_placed_records_at_address() {
+        let addr = 0x12_3456_7800u64;
+        let [lo, hi] = placed_words(7, addr);
+        let placed_key = u64::from(hi) << 32 | u64::from(lo);
+        assert!(is_placed_key_at(placed_key, addr));
+        assert!(!is_placed_key_at(placed_key, addr + 0x100));
+
+        let [clo, chi] = constant_words(addr, 256).unwrap();
+        let const_key = u64::from(chi) << 32 | u64::from(clo);
+        assert!(!is_placed_key_at(const_key, addr));
+        let table_key = u64::from(1u32) << 32 | u64::from(lo);
+        assert!(!is_placed_key_at(table_key, addr));
+    }
+
+    #[test]
+    fn queued_texture_replacements_coalesce_and_drain() {
+        let _guard = REPLACED_TEXTURES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = take_replaced_textures();
+        queue_texture_replaced(0x1000, 0xA000, false);
+        queue_texture_replaced(0x2000, 0xB000, true);
+        queue_texture_replaced(0x1000, 0xA000, true);
+        let drained = take_replaced_textures();
+        assert_eq!(drained, vec![(0x1000, 0xA000, true), (0x2000, 0xB000, true)]);
+        assert!(take_replaced_textures().is_empty());
     }
 }

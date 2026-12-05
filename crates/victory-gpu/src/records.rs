@@ -844,6 +844,41 @@ pub(crate) fn forgotten(i: u32, generation: u32) {
     }
 }
 
+/// Rebuilds (`remake == true`) or unmakes (`remake == false`) every live
+/// canonical descriptor slot mirroring one of `entries` or a placed texture
+/// starting at `start`.
+pub(crate) fn refresh_texture(entries: &[(u32, u32)], start: u64, remake: bool) {
+    let at = READY.load(Acquire);
+    if at == 0 {
+        return;
+    }
+    // SAFETY: `READY` stores `&'static Canon` with `Release` once initialized.
+    let c = unsafe { &*(at as *const Canon) };
+    for &(i, generation) in entries {
+        let key = key_of(i, generation);
+        let slot = c.shards[shard_of(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied();
+        if let Some(slot) = slot {
+            c.host.refresh_slot(slot, key, remake);
+        }
+    }
+    if start != 0 {
+        c.host.refresh_placed_at(start, remake);
+        // Also cover tabled `View::Placed` slots skipped by `HostHeap::placed`
+        // (`tabled_lately`): inline placed keys encode `PLACED` and `start`.
+        let limit = (c.next.load(Relaxed) as usize).min(c.keys.len());
+        for slot in 1..limit {
+            let key = c.keys[slot].load(Acquire);
+            if crate::descriptor::is_placed_key_at(key, start) {
+                c.host.refresh_slot(slot as u32, key, remake);
+            }
+        }
+    }
+}
+
 pub(crate) fn round(required: bool) {
     let c = canon();
     let mut all = 0u64;

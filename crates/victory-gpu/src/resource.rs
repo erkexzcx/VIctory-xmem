@@ -1667,16 +1667,32 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             && r.desc.sample_count <= 1;
         // The levels views show, those of the slots shaders
         // pick by index among them.
+        let is_alias = r.host.placed.load(Relaxed) && alias_of(this).is_some();
+        let title_filled = can_pool_or_evict_as_title_filled(fills(&r.desc), is_alias);
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && !is_alias {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
         }
         let texture = match fit {
-            Some(_) => host_texture_in(&r.desc.from_level(base), r.host.state, clear, false, false),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            Some(_) => host_texture_in(
+                &r.desc.from_level(base),
+                r.host.state,
+                clear,
+                false,
+                false,
+                !is_alias,
+            ),
+            None => host_texture_in(
+                &r.desc.from_level(base),
+                r.host.state,
+                clear,
+                false,
+                true,
+                !is_alias,
+            ),
         };
         let Some(texture) = texture else {
             if fit.is_none() {
@@ -1705,7 +1721,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
+        host.filled = title_filled;
         if host.filled {
             sweep_members().insert(this as usize);
             KINDS[0].fetch_add(1, Relaxed);
@@ -2941,17 +2957,46 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 
 /// A GPU write needs a whole copy before it records any commands. Once the
 /// GPU owns any mip, growing from title memory would lose written texels.
+/// If a placed view was allocated from the CPU-filled texture pool, marked
+/// title-filled, or created with a partial mip chain (`base > 0`) before its
+/// aliased source target was registered (view-first order), detach the old
+/// copy onto `REPLACED` BEFORE `want_level()`, allocate a full-mip private
+/// copy, and queue descriptor slot rebuilding for `make_waiting()`.
 #[cfg(windows)]
 pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     if this.is_null() || resource(this).desc.dimension == BUFFER {
         return None;
     }
-    resource(this)
-        .host
-        .copy_destination
-        .store(true, std::sync::atomic::Ordering::Release);
+    let r = resource(this);
+    r.host.copy_destination.store(true, Release);
+    let mut detached = false;
+    if r.host.placed.load(Relaxed) && alias_of(this).is_some() {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_detach = made.as_ref().is_some_and(|(host, _)| {
+            copy_target_needs_detach(true, host.piece.is_some(), host.filled, host.base > 0)
+        });
+        if needs_detach {
+            r.host.wanted.store(0, Relaxed);
+            crate::texture::unstage(this);
+            if let Some(old) = made.take() {
+                if old.0.filled {
+                    sweep_members().remove(&(this as usize));
+                }
+                REPLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((crate::host::moment(), old));
+                detached = true;
+            }
+        }
+    }
     want_level(this, 0);
-    host_copy(this)
+    let fresh = host_copy(this);
+    if detached {
+        crate::descriptor::queue_texture_replaced(this as usize, r.data() as u64, fresh.is_some());
+    }
+    fresh
 }
 
 /// Translate the title's mip, array slice and plane to the host copy's layout.
@@ -2995,27 +3040,23 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+/// Whether a texture may be treated as CPU-filled (eligible for texture-pool
+/// sub-allocation and idle eviction). Placed views that alias a GPU render
+/// target or UAV are filled by GPU copies, never CPU uploads.
+fn can_pool_or_evict_as_title_filled(fills_desc: bool, is_alias: bool) -> bool {
+    fills_desc && !is_alias
 }
 
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
-#[cfg(windows)]
-fn host_texture_as(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-    reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_in(desc, state, clear, reserved, true)
+/// Whether an existing host copy must be detached and replaced with a private,
+/// full-mip, non-pooled allocation when a placed alias view becomes a GPU copy
+/// target (view-first creation order, including partial-mip `base > 0` views).
+fn copy_target_needs_detach(
+    is_alias: bool,
+    is_pooled: bool,
+    is_title_filled: bool,
+    has_partial_mips: bool,
+) -> bool {
+    is_alias && (is_pooled || is_title_filled || has_partial_mips)
 }
 
 #[cfg(windows)]
@@ -3025,6 +3066,7 @@ fn host_texture_in(
     clear: *const c_void,
     reserved: bool,
     grow: bool,
+    allow_pool: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -3082,7 +3124,8 @@ fn host_texture_in(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if allow_pool
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -5889,5 +5932,24 @@ float4 lit() : SV_Target { return 1.0; }
         println!(
             "placed copied: the view placed before the copy holds its blocks with the switch, not without"
         );
+    }
+
+    #[test]
+    fn alias_views_are_not_pooled_or_evicted_as_title_filled() {
+        assert!(can_pool_or_evict_as_title_filled(true, false));
+        assert!(!can_pool_or_evict_as_title_filled(true, true));
+        assert!(!can_pool_or_evict_as_title_filled(false, false));
+        assert!(!can_pool_or_evict_as_title_filled(false, true));
+
+        // View-first alias copy targets detach if previously pooled, title-filled,
+        // or partial-mip (`base > 0`) so descriptor refresh covers every slot kind.
+        assert!(copy_target_needs_detach(true, true, true, false));
+        assert!(copy_target_needs_detach(true, true, false, false));
+        assert!(copy_target_needs_detach(true, false, true, false));
+        assert!(copy_target_needs_detach(true, false, false, true));
+        assert!(!copy_target_needs_detach(true, false, false, false));
+        // Non-alias copy targets keep main's exact behavior.
+        assert!(!copy_target_needs_detach(false, true, true, true));
+        assert!(!copy_target_needs_detach(false, false, true, true));
     }
 }
