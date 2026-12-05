@@ -11,6 +11,7 @@ const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
+const STALE: u8 = 16;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
@@ -215,6 +216,7 @@ const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
 const QUICK_RETURN: usize = 13;
 const PASS_MICROS: usize = 14;
+const DECAYED: usize = 15;
 const QUICK_MS: u64 = 2_000;
 
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
@@ -377,7 +379,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -886,6 +888,9 @@ fn tick(ticks: u64, budget: &mut usize) {
     let live = LIVE_VRAM.load(Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
     let mut reached: Vec<Move> = Vec::new();
+    // On the card, not heated for STALE busy ticks (~3 s) and hit at most
+    // once: they make room for hotter pages before they turn COLD (30 s).
+    let mut stale: Vec<Move> = Vec::new();
     // Below the heat: pages the card has asked for by address (`lazy::want`,
     // descriptors, records, mirrors, ranges of 64 MiB and more that `heat`
     // leaves out) and the CPU never touched; they go up after the warm ones.
@@ -948,6 +953,12 @@ fn tick(ticks: u64, budget: &mut usize) {
                     cold.push(m);
                 } else if pressed {
                     on_card.push(m);
+                } else if swap()
+                    && age >= STALE
+                    && age != u8::MAX
+                    && paged.hits[index].load(Ordering::Relaxed) <= 1
+                {
+                    stale.push(m);
                 }
                 continue;
             }
@@ -988,8 +999,27 @@ fn tick(ticks: u64, budget: &mut usize) {
                     continue;
                 }
                 if (flags & STRIKES) >> 4 >= SETTLED {
-                    continue;
+                    // Strikes never decayed: a page the CPU filled once at
+                    // load stayed in RAM for the whole run however long the
+                    // card read it afterwards. A settled page the card
+                    // keeps reading (it is hot here) and the CPU has not
+                    // touched since it went down gets one strike back after
+                    // its probation; a new touch strikes it again.
+                    if decay() && !real {
+                        if quiet != 0 {
+                            paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
+                            continue;
+                        }
+                        paged.flags[index].store(
+                            (flags & !STRIKES) | (SETTLED - 1) << 4,
+                            Ordering::Release,
+                        );
+                        count(DECAYED, 1);
+                    } else {
+                        continue;
+                    }
                 }
+                let quiet = paged.quiet[index].load(Ordering::Relaxed);
                 if quiet != 0 {
                     paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
                     continue;
@@ -1109,6 +1139,11 @@ fn tick(ticks: u64, budget: &mut usize) {
                 DOWN_COLD,
                 &mut remaining,
             ) as usize;
+        }
+        let strong = up.iter().filter(|m| m.weight >= 4).count();
+        let still = strong.min(remaining).saturating_sub(most);
+        if still != 0 && !stale.is_empty() {
+            most += planned(stale, still, false, DOWN_COLD, &mut remaining) as usize;
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
         let warm = planned(up, most, true, UP, &mut remaining) as usize;
@@ -1410,6 +1445,21 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
     any_seen
 }
 
+/// `VICTORY_STRIKE_DECAY=1`: settled pages the CPU leaves alone win a strike
+/// back (see `tick`). Unmeasured.
+fn decay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STRIKE_DECAY").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_PAGE_SWAP=1`: when the card room is full, pages hit 4 times or
+/// more displace on-card pages idle for 3 s, not only the 30 s cold ones.
+/// Unmeasured.
+fn swap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_SWAP").is_some_and(|v| v == "1"))
+}
+
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
@@ -1459,6 +1509,25 @@ pub(super) fn line() -> Option<String> {
             .iter()
             .filter(|f| f.load(Ordering::Relaxed) & STRIKES != 0)
             .count();
+        let (mut w_crowd, mut w_settled, mut w_quiet, mut w_noview) = (0usize, 0, 0, 0);
+        for i in 0..paged.pages() {
+            let f = paged.flags[i].load(Ordering::Relaxed);
+            if f & ON_CARD != 0 || paged.age[i].load(Ordering::Relaxed) >= COLD {
+                continue;
+            }
+            if f & CROWDED != 0 {
+                w_crowd += 1;
+            } else if paged.views_of(i).next().is_none() {
+                w_noview += 1;
+            } else if (f & STRIKES) >> 4 >= SETTLED {
+                w_settled += 1;
+            } else if paged.quiet[i].load(Ordering::Relaxed) != 0 {
+                w_quiet += 1;
+            }
+        }
+        if paged.pages() >= 64 {
+            tracing::info!(id, w_crowd, w_noview, w_settled, w_quiet, "warm pages left in RAM");
+        }
         pages += paged.pages();
         card += on;
         if paged.pages() >= 64 {
@@ -1479,7 +1548,7 @@ pub(super) fn line() -> Option<String> {
         }
     }
     let mut line = format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; of the pages that came to the card {} were in pools opened there, {} went up never touched by the processor, {} after the processor's mapping was taken and watched and {} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {}, {}, {} and {} of them; the card's reads marked {} pages in the last tick, {:.0} a tick over {} ticks ({} of them busy); last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; of the pages that came to the card {} were in pools opened there, {} went up never touched by the processor, {} after the processor's mapping was taken and watched and {} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {}, {}, {} and {} of them; the card's reads marked {} pages in the last tick, {:.0} a tick over {} ticks ({} of them busy); last pass {} us; {} pages wait for room; {} strikes decayed; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
@@ -1508,6 +1577,7 @@ pub(super) fn line() -> Option<String> {
         BUSY_TICKS.load(Ordering::Relaxed),
         n[PASS_MICROS],
         n[HELD_BACK],
+        n[DECAYED],
     );
     line.push_str(&sticky_text(&pools));
     Some(line)

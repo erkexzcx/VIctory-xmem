@@ -2356,6 +2356,9 @@ struct Deferred {
         std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// The last slow [`crate::memory::ready`] for this list
+    /// (`VICTORY_MEMO=1`): what it answered, at its epoch.
+    memo: Option<crate::memory::Memo>,
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
@@ -3380,6 +3383,13 @@ fn land() {
 /// that a thread waiting for a landing may hold, so the landing thread
 /// leaves them to this one.
 fn late_helper() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // What it does unblocks the thread that sends and, behind it, the
+    // title's threads that wait for room: as high as that one.
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     crate::cores::keep_on_fast_cores("victory-late-wait");
     loop {
         {
@@ -3456,6 +3466,13 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues stand at are left to [`late_helper`].
 fn relay_worker() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // The title's threads wait for landings ("lists in the air") and the
+    // thread that sends is fed by them: as high as that one.
+    // SAFETY: this thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
         return;
@@ -6342,6 +6359,18 @@ impl HostList {
     /// reset.
     pub(crate) fn used(&self, key: usize) -> bool {
         self.deferred().textures.contains(&key)
+    }
+
+    /// [`crate::memory::ready`]'s memo and ask-log of this list, under one
+    /// look at them (`VICTORY_MEMO=1`, `crate::memory::EPOCH`).
+    pub(crate) fn with_ready_memo<R>(
+        &self,
+        f: impl FnOnce(&mut Option<crate::memory::Memo>, &dyn Fn(usize) -> bool) -> R,
+    ) -> R {
+        let mut d = self.deferred();
+        let d = &mut *d;
+        let (memo, textures) = (&mut d.memo, &d.textures);
+        f(memo, &|key| textures.contains(&key))
     }
 
     pub(crate) fn after_gpu(&self, work: impl Fn() + Send + 'static) {

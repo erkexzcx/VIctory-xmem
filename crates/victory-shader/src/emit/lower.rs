@@ -3426,6 +3426,7 @@ impl<'a> Lower<'a> {
                 .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
             if header
                 && !(exits && shadow_mask::bounded_loop(p.blocks[b].offset, self.iteration_limit()))
+                && !shadow_mask::counted_loop(p, b, self.iteration_limit())
             {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);

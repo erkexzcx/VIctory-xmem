@@ -316,7 +316,11 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
-    let priority: Option<i32> = Some(-1);
+    // Below normal the threads that translate were starved by the title's
+    // own threads when the machine was busy, which is when a list not yet
+    // translated holds the line's submissions (and a present behind them):
+    // the work the title handed over is what the card is fed with.
+    let priority: Option<i32> = None;
     for i in 0..threads {
         let worker = move || {
             if let Some(p) = priority {

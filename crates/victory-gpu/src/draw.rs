@@ -2827,7 +2827,7 @@ impl State {
                 && crate::um::residency::fresh(u64::from(words[2]) << 32 | u64::from(words[1]))
                 && let Some((start, len)) = crate::records::place(at)
             {
-                crate::um::heat(start, len);
+                crate::um::heat_view(start, len);
             }
             if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
                 let written = match kind {

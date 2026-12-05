@@ -63,17 +63,20 @@ impl Pool {
     fn help(&self) {
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            let Some((work, from, to)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
             state.running += 1;
             drop(state);
-            let working = crate::timeline::span("a landing's job");
-            // SAFETY: counted in `running`, so `each` has not returned.
-            let ran =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
-            working.end();
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for i in from..to {
+                    let working = crate::timeline::span("a landing's job");
+                    // SAFETY: counted in `running`, so `each` has not returned.
+                    unsafe { (*work.0)(i) };
+                    working.end();
+                }
+            }));
             state = self.state();
             state.running -= 1;
             state.panicked |= ran.is_err();
@@ -110,10 +113,12 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let Some((_, i)) = take(&mut self.state()) else {
+                let Some((_, from, to)) = take(&mut self.state()) else {
                     break;
                 };
-                f(i);
+                for i in from..to {
+                    f(i);
+                }
             }
         }));
         let mut state = self.state();
@@ -131,14 +136,17 @@ impl Pool {
     }
 }
 
-/// The next number of the batch, if there is one.
-fn take(state: &mut State) -> Option<(Work, usize)> {
+/// The next numbers of the batch, if there is one: a few at a time, since
+/// a job's work can cost less than taking the lock for each would.
+fn take(state: &mut State) -> Option<(Work, usize, usize)> {
     let work = state.work?;
     if state.next >= state.count {
         return None;
     }
-    state.next += 1;
-    Some((work, state.next - 1))
+    let n = ((state.count - state.next) / 8).clamp(1, 32);
+    let from = state.next;
+    state.next += n;
+    Some((work, from, (from + n).min(state.count)))
 }
 
 /// [`Pool::each`] on threads kept for a submission's own steps: what goes up
