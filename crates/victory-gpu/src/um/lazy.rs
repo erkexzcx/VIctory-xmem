@@ -479,6 +479,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
         return None;
     }
     mark(at, len);
+    let mut step = crate::timeline::span("lazy bind: release kept");
     for (k, &e) in was.iter().enumerate() {
         if e & KEPT != 0 {
             unsafe {
@@ -500,7 +501,9 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
             .count();
         let (base, from) = (at + k * K64, offset + (k * K64) as u64);
         let protection = if touched { READ_WRITE } else { 0 };
+        step.next("lazy bind: driver map");
         let shown = super::map(id, from, n * K64, base, protection);
+        step.next("lazy bind: protect and mark");
         if shown {
             count(if seen { SEEN_AT_ONCE } else { NOT_SEEN }, n as u64);
         }
@@ -558,6 +561,7 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
         ok &= shown;
         k += n;
     }
+    step.end();
     count(BINDS, was.len() as u64);
     Some(ok)
 }

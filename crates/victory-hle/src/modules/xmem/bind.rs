@@ -34,6 +34,7 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
     }
     let base = ops[0].at;
     let len = ops.len() * PAGE;
+    let mut step = victory_gpu::timeline::span("page binding: unmapping notice");
     if mode != Mode::Open {
         victory_gpu::title_memory_unmapping(base, len);
     }
@@ -46,7 +47,9 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         }
         return gone;
     };
+    step.next("page binding: settle");
     first.section.settle(base);
+    step.next("page binding: lazy bind");
     match victory_gpu::um::lazy::bind(first.section.um, (first.index * PAGE) as u64, len, base) {
         Some(true) => {}
         _ => return false,
@@ -55,7 +58,9 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         let s = op.slice.as_ref().unwrap();
         physical.views.insert(op.at, s.clone());
     }
+    step.next("page binding: remapped notice");
     victory_gpu::title_memory_remapped(base, len);
+    step.next("page binding: views");
     for op in ops {
         let s = op.slice.as_ref().unwrap();
         victory_gpu::title_memory_view(
@@ -65,6 +70,7 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
             (s.index * PAGE) as u64,
         );
     }
+    step.end();
     static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     let pages = CALLS[0].fetch_add(ops.len() as u64, Ordering::Relaxed) + ops.len() as u64;
     if mode == Mode::Replace {

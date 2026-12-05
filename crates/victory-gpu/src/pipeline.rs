@@ -666,6 +666,13 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
+    let live = LIVE_SKIP.read().unwrap_or_else(|e| e.into_inner());
+    if hashes.is_empty() && live.is_empty() {
+        return None;
+    }
+    if let Some(shader) = p.shaders.iter().find(|shader| live.contains(&shader.hash)) {
+        return Some(shader.hash.as_str());
+    }
     if hashes.is_empty() {
         return None;
     }
@@ -673,6 +680,25 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+/// Shader hashes skipped as `VICTORY_SKIP_PIPELINES`'s are, read again
+/// while the title runs from the capture folder's `skip` file
+/// ([`reload_live_skip`]): a draw can be looked for without a restart.
+#[cfg(all(windows, feature = "diagnostics"))]
+static LIVE_SKIP: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Reads the capture folder's `skip` file into [`LIVE_SKIP`] (empty when
+/// there is none).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn reload_live_skip(folder: &std::path::Path) {
+    let value = std::fs::read_to_string(folder.join("skip")).unwrap_or_default();
+    let hashes = parse_skip_hashes(&value.replace(['\n', ' '], ","));
+    let mut live = LIVE_SKIP.write().unwrap_or_else(|e| e.into_inner());
+    if *live != hashes {
+        tracing::info!(?hashes, "live skipped shaders");
+        *live = hashes;
+    }
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]

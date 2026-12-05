@@ -146,6 +146,12 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if frame % 30 == 0
+        && let Some(folder) = folder()
+    {
+        crate::pipeline::reload_live_skip(folder);
+    }
     if let Some(go) = folder().map(|f| f.join("go"))
         && go.exists()
         && std::fs::remove_file(&go).is_ok()

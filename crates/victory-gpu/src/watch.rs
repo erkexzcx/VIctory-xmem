@@ -2912,9 +2912,13 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    let mut step = crate::timeline::span("unmapping: copy-backs");
     crate::texback::remapped(at, len);
+    step.next("unmapping: views");
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    step.next("unmapping: guards");
     let mut g = title_memory_changed(at, len);
+    step.next("unmapping: blocks");
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
         let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -2933,6 +2937,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
     }
+    drop(g);
+    step.end();
 }
 
 /// The title is about to free or decommit memory of its own,
