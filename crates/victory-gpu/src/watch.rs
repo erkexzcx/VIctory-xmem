@@ -2020,12 +2020,51 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     )),
 });
 
+/// Threads blocked waiting for [`GUARDS`] (faults, refreshes).
+static GUARDS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The lock of [`GUARDS`] once others got their turn: a runtime change of
+/// page mappings ([`Remapping`]) takes the guards alone several times for
+/// each group of 64 pages, and the standard lock lets the running thread
+/// take it again before the waiters it woke run. A title thread's fault on
+/// any address then waited for the whole change (10-15 ms faults behind
+/// 11-15 ms of "the line: page mappings" while textures stream in). The
+/// changing thread steps aside for those already waiting, for at most half
+/// a millisecond each time.
+fn let_waiters_in() {
+    let_in(&GUARDS_WAITING);
+}
+
+/// A lock taken alone while the runtime changes page mappings on this
+/// thread ([`Remapping`]): waits up to half a millisecond for the threads
+/// `waiting` counts to take it first ([`let_waiters_in`]).
+pub(crate) fn let_in(waiting: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if waiting.load(Relaxed) == 0 || !CHANGING.get().0 {
+        return;
+    }
+    let until = crate::clock::Instant::now() + std::time::Duration::from_micros(500);
+    while waiting.load(Relaxed) > 0 && crate::clock::Instant::now() < until {
+        std::thread::yield_now();
+    }
+}
+
+/// [`waited`] for the lock of [`GUARDS`], counted in [`GUARDS_WAITING`].
+fn wait_for_guards<T>(f: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    GUARDS_WAITING.fetch_add(1, Relaxed);
+    let got = waited(3, f);
+    GUARDS_WAITING.fetch_sub(1, Relaxed);
+    got
+}
+
 /// The guards, alone.
 fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
+    let_waiters_in();
     if let Ok(g) = GUARDS.try_write() {
         return g;
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    wait_for_guards(|| GUARDS.write().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -2034,7 +2073,7 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_read() {
         return g;
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    wait_for_guards(|| GUARDS.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// A page's number, spread.

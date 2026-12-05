@@ -2679,12 +2679,40 @@ fn reads_under_placed(runs: &[&HostList]) -> bool {
     );
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(_, address, len) => touches(&placed, *address, *address + *len),
-            Step::Host(_, (from, to)) if from < to => touches(&placed, *from, *to),
+            Step::Refresh(_, address, len) => {
+                let hit = touches(&placed, *address, *address + *len);
+                #[cfg(feature = "diagnostics")]
+                if hit {
+                    blame("a refresh under a shader's placed write", &placed, *address, *len);
+                }
+                hit
+            }
+            Step::Host(_, (from, to)) if from < to => {
+                let hit = touches(&placed, *from, *to);
+                #[cfg(feature = "diagnostics")]
+                if hit {
+                    blame("a host step under a shader's placed write", &placed, *from, to - from);
+                }
+                hit
+            }
             Step::Texture(upload) => {
                 let (at, n) = upload.memory();
-                touches(&placed, at, at + n)
-                    || flights.iter().any(|f| f.sections.touches(at, at + n))
+                let direct = touches(&placed, at, at + n);
+                let hit = direct || flights.iter().any(|f| f.sections.touches(at, at + n));
+                #[cfg(feature = "diagnostics")]
+                if hit {
+                    blame(
+                        if direct {
+                            "a texture upload under a shader's placed write"
+                        } else {
+                            "a texture upload in a section a shader writes"
+                        },
+                        &placed,
+                        at,
+                        n,
+                    );
+                }
+                hit
             }
             _ => false,
         })

@@ -247,12 +247,35 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     watched: std::sync::Mutex::new(std::collections::BTreeSet::new()),
 });
 
+/// Threads blocked waiting for [`VIEWS`].
+static VIEWS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Ok(v) = VIEWS.try_read() {
+        return v;
+    }
+    VIEWS_WAITING.fetch_add(1, Relaxed);
+    let v = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    VIEWS_WAITING.fetch_sub(1, Relaxed);
+    v
 }
 
+/// A change of page mappings takes this alone once per page it maps
+/// (`title_memory_view`); the standard lock let it take it again before the
+/// readers it woke ran, and list threads looking up views waited out whole
+/// changes of thousands of pages. It steps aside for them first
+/// (`crate::watch::let_in`).
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::watch::let_in(&VIEWS_WAITING);
+    if let Ok(v) = VIEWS.try_write() {
+        return v;
+    }
+    VIEWS_WAITING.fetch_add(1, Relaxed);
+    let v = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+    VIEWS_WAITING.fetch_sub(1, Relaxed);
+    v
 }
 
 /// The runtime made a section for physical pages: what was known of one

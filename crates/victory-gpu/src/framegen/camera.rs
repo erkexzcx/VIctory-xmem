@@ -108,7 +108,16 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
     }
     let from = address as usize;
     // At submission, after the copies placed before it, as the GPU will see the buffer.
-    list.defer_host_read(from, 52 * 4, move || {
+    // Not declared as a read of title memory: the camera's constants are
+    // written by the title's CPU before it submits, and a read declared
+    // inside a range shaders may write (the title's 174 MB arena, under a
+    // view in a table) made every submission with it wait for all the
+    // flights in the air first: 10-27 ms of the submitting thread a frame
+    // with frame generation on, the card's work no longer overlapping the
+    // CPU's. A read that caught a shader's write half done is no camera
+    // (`Sample::decode` and the jitter match refuse it): that frame is
+    // generated without the camera, as when none matches.
+    list.defer_host(move || {
         let mut bytes = [0; 52 * 4];
         if !crate::host::read_into(from as *const u8, &mut bytes) {
             return;
