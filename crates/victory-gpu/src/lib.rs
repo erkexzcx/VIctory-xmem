@@ -62,6 +62,8 @@ mod material_demand;
 mod memory;
 pub mod object;
 #[cfg(windows)]
+mod pick_refresh;
+#[cfg(windows)]
 mod pillarbox;
 #[cfg(windows)]
 pub mod pipeline;

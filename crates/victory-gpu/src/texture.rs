@@ -96,6 +96,24 @@ struct Last {
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     levels: Vec<Level>,
+    /// The write-watch asking taken before [`Staging::refresh_ahead`] read
+    /// the bytes (`None`: no watch covers the memory); meaningful while
+    /// `ahead_pending`.
+    ahead: Option<AheadAsk>,
+    /// The bytes were captured ahead of submission and not yet checked
+    /// against the writes since (`VICTORY_PICK_REFRESH_AHEAD`).
+    ahead_pending: bool,
+    /// The last `capture` read memory the write watch does not see (card
+    /// writes leave nothing in its journal): a clean verdict of the watch
+    /// means nothing for it.
+    unwatched: bool,
+}
+
+/// A kernel write-watch asking ([`crate::watch::writes`] unguarded: the
+/// pool never installs guards).
+#[derive(Clone, Copy)]
+struct AheadAsk {
+    asked: u64,
 }
 
 enum Levels {
@@ -1258,12 +1276,23 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // record `CopyTextureRegion`. This guarantees zero frames of latency when
     // title memory changes (including 3-buffer Bink video rings) and eliminates
     // the race with submissions joined and lists translated on our threads.
+    let ahead = crate::pick_refresh::enabled()
+        && picking.is_some()
+        && staging.once.load(Relaxed)
+        // Nothing to do for one captured already (the job would early-out).
+        && staging.last.try_lock().map_or(true, |last| last.hash.is_none());
+    let sent = ahead.then(|| staging.clone());
     list.defer_texture(PreludeUpload {
         staging,
         copy,
         _placed: crate::resource::Placed::for_upload(resource),
         spared: 0,
     });
+    // After the deferral: the refresh at submission finds the list's step
+    // whether or not the job has run (it validates what the job read).
+    if let Some(staging) = sent {
+        crate::pick_refresh::send(staging);
+    }
 }
 
 /// `VICTORY_KEEP_GPU_WRITTEN=1`: an upload from title
@@ -1816,26 +1845,49 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = crate::clock::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
-        let read = self.refresh_now();
+        let read = self.refresh_now(false);
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
-    /// Returns the bytes of title memory read.
-    fn refresh_now(&self) -> usize {
+    /// Reads the texture's memory ahead of submission, on a thread of
+    /// After [`Self::refresh_ahead`] panicked: what it captured may be half
+    /// detiled under a hash already set, so the submission captures anew.
+    pub(crate) fn refresh_ahead_failed(&self) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.hash = None;
+        last.partial = None;
+        last.ahead = None;
+        last.ahead_pending = false;
+    }
+
+    /// [`crate::pick_refresh`] (`VICTORY_PICK_REFRESH_AHEAD`), for a `once`
+    /// staging the submission has not captured. The submission's refresh
+    /// checks the bytes (`refresh_timed`).
+    pub(crate) fn refresh_ahead(&self) {
+        let _ = self.refresh_now(true);
+    }
+
+    /// Returns the bytes of title memory read. `ahead`: the job of
+    /// [`Self::refresh_ahead`], not a submission's refresh.
+    fn refresh_now(&self, ahead: bool) -> usize {
         let whole = crate::clock::Instant::now();
         if cost_profile() {
             COST.with(|v| v.set(Some([0; 4])));
             READ_PROFILE.set([0; 6]);
         }
-        let read = self.refresh_timed();
+        let read = self.refresh_timed(ahead);
         let us = whole.elapsed().as_micros() as u64;
         if self.from_recheck.load(std::sync::atomic::Ordering::Relaxed) {
             action_memory::add(8, us);
             action_memory::add(9, read as u64);
         }
-        REFRESH_WAITS[2].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+        // An ahead job's time is the pick refresh's "workers" counter, not
+        // the submitting thread's wait.
+        if !ahead {
+            REFRESH_WAITS[2].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+        }
         if cost_profile() {
             let parts = COST.with(|v| v.take().unwrap_or_default());
             let reads = READ_PROFILE.get();
@@ -1848,15 +1900,97 @@ impl Staging {
         read
     }
 
-    fn refresh_timed(&self) -> usize {
+    fn refresh_timed(&self, ahead: bool) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
         let size = self.read;
         let start = self.memory as usize;
-        let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
+        // One lock scope for the asking, the read and the mark of an ahead
+        // capture, so that a refresh at submission sees all or none of it.
+        let mut last = if ahead {
+            self.last.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()))
+        };
         let last = &mut *last;
-        let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && last.hash.is_some() {
-            return 0;
+        let alone = self.once.load(Relaxed);
+        if ahead {
+            if !alone || last.hash.is_some() || self.uploaded.load(Relaxed) {
+                #[cfg(feature = "diagnostics")]
+                crate::pick_refresh::count(
+                    &crate::pick_refresh::COUNTS[crate::pick_refresh::TOO_LATE],
+                    1,
+                );
+                return 0;
+            }
+            // Asked before the bytes are read: a write after it is told.
+            // Only the kernel's watch: asking the guards would protect
+            // title view memory from a background thread.
+            last.ahead = crate::watch::writes(start, start + size, false)
+                .map(|(asked, _)| AheadAsk { asked });
+            let read = self.capture(last, alone, false);
+            // Memory the watch does not see: submission hashes it again.
+            if last.unwatched {
+                last.ahead = None;
+            }
+            if last.hash.is_some() {
+                last.ahead_pending = true;
+                #[cfg(feature = "diagnostics")]
+                crate::pick_refresh::count(
+                    &crate::pick_refresh::COUNTS[crate::pick_refresh::CAPTURED],
+                    1,
+                );
+            }
+            return read;
         }
+        if alone && last.hash.is_some() {
+            if !last.ahead_pending {
+                return 0;
+            }
+            last.ahead_pending = false;
+            #[cfg(feature = "diagnostics")]
+            use crate::pick_refresh as pr;
+            let ask = last.ahead.take();
+            // The reads that follow are decided as for a first capture, not
+            // throttled by the ahead one (`partial`).
+            if let Some(AheadAsk { asked }) = ask
+                && let Some((_, written)) =
+                    waited(1, || crate::watch::writes(start, start + size, false))
+            {
+                if written.iter().all(|&(_, w)| w <= asked) {
+                    #[cfg(feature = "diagnostics")]
+                    pr::count(&pr::COUNTS[pr::CLEAN], 1);
+                    return 0;
+                }
+                #[cfg(feature = "diagnostics")]
+                pr::count(&pr::COUNTS[pr::REWRITTEN], 1);
+                last.hash = None;
+                last.partial = None;
+                return self.capture(last, alone, true);
+            }
+            // No watch covers it (or it no longer answers): hash again; the
+            // same hash skips the detile.
+            #[cfg(feature = "diagnostics")]
+            pr::count(&pr::COUNTS[pr::NO_WATCH], 1);
+            last.partial = None;
+            let before = last.hash;
+            let read = self.capture(last, alone, true);
+            #[cfg(feature = "diagnostics")]
+            if last.hash == before {
+                pr::count(&pr::COUNTS[pr::NO_WATCH_SAME], 1);
+            }
+            let _ = before;
+            return read;
+        }
+        self.capture(last, alone, false)
+    }
+
+    /// The part of [`Self::refresh_timed`] that reads (under `last`'s lock).
+    /// `force`: a recapture after an ahead one, which detiles even zeros
+    /// (the staging holds the ahead bytes, not the title's now).
+    fn capture(&self, last: &mut Last, alone: bool, force: bool) -> usize {
+        let size = self.read;
+        let start = self.memory as usize;
+        last.unwatched = false;
         if !alone
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, false))
@@ -1941,6 +2075,7 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
+            last.unwatched = true;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1951,7 +2086,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 last.print = print_of(read, Some(hash)).0;
-                if read.iter().all(|&b| b == 0) {
+                if !force && read.iter().all(|&b| b == 0) {
                     return false;
                 }
                 self.detile(read);
@@ -1968,6 +2103,7 @@ impl Staging {
         }
         let window = crate::um::lazy::linear(start, size);
         let scattered = window.is_none() && crate::um::lazy::there(start, size).is_some();
+        last.unwatched = window.is_some() || scattered || crate::um::touches_card(start, size);
         if scattered || crate::um::touches_card(start, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);

@@ -307,6 +307,12 @@ VICTORY_PARTS_ONE_CALL=
 # label: Keep command memory
 VICTORY_KEEP_HOST_BUFFERS=
 
+# Textures the texture pass picks are read and hashed on threads of their
+# own as soon as they are picked, and checked again at submission (the
+# kernel write watch, or a second hash). Experimental.
+# label: Texture refresh at pick
+VICTORY_PICK_REFRESH_AHEAD=
+
 # Shaders find a texture's view at the places its record carries instead of
 # hashing its key; 2: typed buffers too. Experimental; shaders are prepared
 # again once after a change.

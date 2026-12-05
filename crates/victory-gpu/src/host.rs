@@ -7918,6 +7918,8 @@ impl Meter {
                     );
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            crate::pick_refresh::line(frames);
             {
                 let [copies, joined] =
                     [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
