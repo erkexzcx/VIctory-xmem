@@ -440,16 +440,11 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
-/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
-fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+/// Binds [`neutral`] at `at` as a 2D texture's view or an array's, the
+/// dimensions it has; false: it is no such view, and nothing is written.
+fn neutral_at(dimension: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
-    };
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -474,21 +469,32 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
                 },
             },
         },
-        _ => {
-            null_for(view, at);
-            return None;
-        }
+        _ => return false,
     };
     let (Some(texture), Some(host)) = (neutral(), host()) else {
-        null_for(view, at);
-        return None;
+        return false;
     };
     // SAFETY: a slot of our heap, a live texture.
     unsafe {
         host.device
             .CreateShaderResourceView(texture, Some(&desc), at)
     };
-    Some(texture.clone())
+    true
+}
+
+/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
+/// view is a 2D texture's or an array's; else a null one of its kind.
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let dimension = match view {
+        View::Shader(_, Some(desc)) => desc[1],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        _ => 0,
+    };
+    if neutral_at(dimension, at) {
+        return neutral().cloned();
+    }
+    null_for(view, at);
+    None
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -2741,8 +2747,16 @@ impl HostHeap {
         }
     }
 
-    /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held. Under its lock ([`Made`]).
+    /// Makes host slot `index` read nothing again, as it is before its view
+    /// is made: the neutral texture for a 2D texture's view or an array's
+    /// (as the waiting paths show), a null view of the kind it held for the
+    /// others. Under its lock ([`Made`]).
+    ///
+    /// A null 2D view reads zeros, and a title's shader that unpacks a
+    /// normal's channels turns zeros into a normal outside the sphere: the
+    /// trees and shrubs that flashed neon green while their memory was found
+    /// to be another's (issue 37). Grey is a normal the shader can use, and
+    /// a texture still uploading shows grey as it does elsewhere.
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -2752,18 +2766,26 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            // (`neutral_for` writes a null itself for every other kind.)
+            Some(view) => neutral_for(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
+        if kept.is_some() {
+            UNMADE_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
-    /// what they were made from then, become null. None of their locks is
-    /// held here; one made from another record meanwhile is left as it is.
+    /// what they were made from then, are unmade ([`HostHeap::unmake`]).
+    /// None of their locks is held here; one made from another record
+    /// meanwhile is left as it is.
     fn unmake_stale(&self, index: u32, stale: Vec<(u32, u64)>) {
         for (slot, key) in stale {
             if slot == index || key == 0 {
@@ -4982,6 +5004,16 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, own_mips: u3
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Slots unmade because their memory was found to be another texture's
+/// ([`HostHeap::unmake`]), since the start, that show the neutral texture
+/// until their new view is made (the others: a null of their kind).
+pub(crate) static UNMADE_NEUTRAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Slots a null 2D texture view was written for ([`null_for`]) that show the
+/// neutral texture instead, since the start.
+pub(crate) static NULL_NEUTRAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What the texture view a slot is written with has to do with the one it
 /// shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5223,7 +5255,10 @@ pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
 
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
-/// view. Writes to it are dropped, reads give zeros.
+/// view. Writes to it are dropped; reads give zeros, save a 2D texture's
+/// view or an array's, which shows [`neutral`] ([`neutral_at`]): a null 2D
+/// view decodes as green in a title's YCoCg/BC5 shader (issue 37: trees a
+/// few tens of metres out that stayed neon green until they were close).
 fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -5243,9 +5278,21 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
-        // cubes), not always 2D.
-        View::Shader(_, Some(desc)) => return null_like(desc, at),
+        // cubes), not always 2D. One a shader reads as a 2D texture's (or an
+        // array's) is shown as the neutral texture instead: zeros decode as
+        // green in the title's own colour transforms.
+        View::Shader(_, Some(desc)) => {
+            if neutral_at(desc[1], at) {
+                NULL_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            return null_like(desc, at);
+        }
         View::Placed(false, _, desc) => {
+            if neutral_at(desc[1], at) {
+                NULL_NEUTRAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
@@ -5453,6 +5500,30 @@ mod tests {
             assert!(neutral_for(&view(8), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// A null view of a 2D texture (or an array of them) is the neutral
+    /// texture instead: zeros decode as green in the title's own colour
+    /// transforms. Every other kind keeps its null.
+    #[test]
+    fn a_null_2d_texture_view_is_the_neutral_texture() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let view = |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
+        let neutral = NULL_NEUTRAL.load(Relaxed);
+        null_for(&view(4), heap.cpu(0));
+        null_for(&view(5), heap.cpu(1));
+        assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
+        // (A 3D texture's and a cube's stay null; so do buffers'.)
+        null_for(&view(8), heap.cpu(2));
+        null_for(&view(9), heap.cpu(3));
+        null_for(&view(1), heap.cpu(4));
+        assert_eq!(NULL_NEUTRAL.load(Relaxed), neutral + 2);
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.

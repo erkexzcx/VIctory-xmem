@@ -7961,6 +7961,11 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            tracing::info!(
+                "texture slots shown the neutral texture while their view is not made, since the start: {} unmade as their memory was another texture's, {} whose null view the host would have written",
+                crate::descriptor::host::UNMADE_NEUTRAL.load(Ordering::Relaxed),
+                crate::descriptor::host::NULL_NEUTRAL.load(Ordering::Relaxed)
+            );
             image_fence::status();
             {
                 let [queued, due, away, partly, oldest, rechecks, overdue] =
