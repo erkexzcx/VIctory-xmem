@@ -1139,9 +1139,15 @@ const TIGHT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
 
 /// Whether `device` places resources with tight alignment
 /// (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, a tier of 1 or more).
+/// `VICTORY_POOL_TIGHT=0` asks every texture as before #459: no tight flag,
+/// so the piece is a 64 KiB multiple again.
 fn tight(device: &ID3D12Device) -> bool {
-    static TIER: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *TIER.get_or_init(|| {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_POOL_TIGHT").is_some_and(|v| v == "0") {
+            tracing::info!("pool: tight alignment off (VICTORY_POOL_TIGHT=0)");
+            return false;
+        }
         let mut tier = 0i32;
         // SAFETY: the feature's data is one tier, written in place.
         let asked = unsafe {
@@ -1149,8 +1155,8 @@ fn tight(device: &ID3D12Device) -> bool {
         };
         let tier = if asked.is_ok() { tier } else { 0 };
         tracing::info!(tier, "pool: the host's tight alignment tier");
-        tier
-    }) >= 1
+        tier >= 1
+    })
 }
 
 pub(crate) unsafe fn texture_with_growth(

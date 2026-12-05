@@ -73,6 +73,7 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_GEOMETRY_ON_CARD_MB` | `1024` | 128 and up | Card memory for those copies at most, in MiB (taken 128 at a time, within the card's room for title memory) |
 | `VICTORY_ALIAS_BACK` | unset | 0, 1 | Copies textures the host writes back into title memory when a view of another shape (size or format) is placed over them, so the view reads what the GPU wrote, as on the console: GPU-baked RGBA8 textures sampled as BC7/BC5 (skin and clothing shown as coloured pixel noise). Square power-of-two targets up to 4096 only |
 | `VICTORY_INDIRECT_SPLIT_DISPATCHES` | unset | 0, 1 | Indirect dispatches asked for after a compute write open a new clamp batch too, as draws do with `VICTORY_INDIRECT_SPLIT_AFTER_WRITE`: the meshlet culling reads the counts the instance culling just wrote (#523, flickering vehicle and boat parts). Costly with ray tracing on |
+| `VICTORY_POOL_TIGHT` | unset | 0 | `0`: place textures as before the tight-alignment change, at 64 KiB multiples. Diagnostic, for the GPUVM page-fault reports |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
