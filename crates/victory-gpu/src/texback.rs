@@ -184,19 +184,74 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// Copied back for a view of another shape (`VICTORY_ALIAS_BACK`): only
+    /// while the title memory still holds what we last put there.
+    alias: bool,
+}
+
+/// What the last copy-back of each aliased target put into title memory:
+/// owner -> (start, end, hash of the bytes).
+static LAST_PUT: Mutex<Vec<(usize, usize, usize, blake3::Hash)>> = Mutex::new(Vec::new());
+
+fn memory_hash(at: usize, end: usize) -> Option<blake3::Hash> {
+    let mut bytes = vec![0u8; end - at];
+    crate::host::read_into(at as *const u8, &mut bytes).then(|| blake3::hash(&bytes))
+}
+
+/// Whether an aliased target's title memory is still ours: it holds what our
+/// last copy-back put there (or none was made yet). Memory the title has
+/// written since (a texture streamed or uploaded into the same pages, as
+/// placed resources share memory) is no longer the target's: copying the
+/// target back over it would replace the title's newer bytes with stale
+/// render-target bytes (dark blocks where the new texture is drawn).
+fn alias_memory_ours(owner: usize, at: usize, end: usize) -> bool {
+    let last = LAST_PUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|e| e.0 == owner)
+        .copied();
+    match last {
+        None => true,
+        Some((_, a, e, _)) if (a, e) != (at, end) => true,
+        Some((_, _, _, hash)) => memory_hash(at, end) == Some(hash),
+    }
+}
+
+fn alias_memory_taken(owner: usize, what: &str) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    LAST_PUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|e| e.0 != owner);
+    crate::resource::alias_back_drop(owner as This);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(
+            texture = format_args!("{owner:#x}"),
+            n,
+            what,
+            "VICTORY_ALIAS_BACK: the title wrote the memory of a texture copied back; it is no longer copied back"
+        );
+    }
 }
 
 impl Target {
-    pub(crate) fn new(resource: This) -> Option<Self> {
+    pub(crate) fn new(resource: This, alias: bool) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        if alias && !alias_memory_ours(resource as usize, at, end) {
+            alias_memory_taken(resource as usize, "before a write");
+            return None;
+        }
         let ticket = track(resource as usize, at, end);
         Some(Self {
             copy,
             layout,
             ticket,
+            alias,
         })
     }
 
@@ -214,6 +269,7 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    alias: bool,
 }
 
 impl Back {
@@ -288,6 +344,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         mips,
         layout: target.layout,
         ticket: target.ticket,
+        alias: target.alias,
     })
 }
 
@@ -347,6 +404,10 @@ fn put(back: &Back) {
     let (at, end) = back.range();
     let size = end - at;
     let key = back.key();
+    if back.alias && !alias_memory_ours(back.ticket.owner, at, end) {
+        alias_memory_taken(back.ticket.owner, "before its copy-back landed");
+        return;
+    }
     let kept = {
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         kept.iter()
@@ -408,6 +469,12 @@ fn put(back: &Back) {
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    if back.alias {
+        let hash = blake3::hash(&tiled);
+        let mut last = LAST_PUT.lock().unwrap_or_else(|e| e.into_inner());
+        last.retain(|e| e.0 != back.ticket.owner);
+        last.push((back.ticket.owner, at, end, hash));
+    }
     if back.ticket.valid.load(Ordering::Acquire) {
         KEPT.lock()
             .unwrap_or_else(|e| e.into_inner())

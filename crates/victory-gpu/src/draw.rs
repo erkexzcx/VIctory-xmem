@@ -477,6 +477,26 @@ fn splits_after(kind: u32, wrote: u8) -> bool {
     kind != 2 && wrote & crate::waits::COMPUTE != 0
 }
 
+/// `VICTORY_INDIRECT_SPLIT_DISPATCHES=1` (off by default): indirect
+/// dispatches (kind 2) asked for after a compute write open a new batch too,
+/// as draws do ([`splits_after`]). The meshlet culling's own dispatches read
+/// counts the instance culling just wrote; served from an older batch they
+/// cull with stale counts and parts of vehicles and boats flicker (#523's
+/// last note). Re-batching dispatches cost ~30 % only with ray tracing's
+/// dispatches in the lists (`VICTORY_BVH_BUILDER=0` ran at full speed).
+fn split_dispatches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_INDIRECT_SPLIT_DISPATCHES");
+        if on {
+            tracing::info!(
+                "indirect dispatches are split after a compute write too (VICTORY_INDIRECT_SPLIT_DISPATCHES)"
+            );
+        }
+        on
+    })
+}
+
 /// Batches opened anew for a draw record after a compute write
 /// ([`split_after_write`]), since the last line.
 static SPLITS: AtomicU64 = AtomicU64::new(0);
@@ -5668,8 +5688,10 @@ impl State {
         // before its own cull ran (#523: vehicle bodies missing or solid
         // black). A new batch, after a wait for those writes.
         // (Dispatches, kind 2, as before: re-batching them cost ~30 %.)
+        let wrote = self.batch.as_ref().map_or(0, |b| b.wrote);
         let split = split_after_write()
-            && splits_after(kind, self.batch.as_ref().map_or(0, |b| b.wrote));
+            && (splits_after(kind, wrote)
+                || (kind == 2 && wrote & crate::waits::COMPUTE != 0 && split_dispatches()));
         if split {
             self.batch = None;
             SPLITS.fetch_add(1, Ordering::Relaxed);

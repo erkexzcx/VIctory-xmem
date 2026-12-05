@@ -62,6 +62,11 @@ const SWAPCHAIN_VERSION: u64 = 0x3000b;
 const SWAPCHAIN_UI: u64 = 0x30002;
 const TEXTURE_2D: u32 = 2;
 const RGBA8_UNORM: u32 = 10;
+const RGB10A2_UNORM: u32 = 17;
+/// FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE.
+const HDR_FLAG: u32 = 1 << 5;
+/// FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ.
+const TRANSFER_PQ: u32 = 1;
 const UI_PREMULTIPLIED: u32 = 1 << 0;
 // The title redraws the plane while the proxy still composes it over generated frames.
 const UI_DOUBLE_BUFFERED: u32 = 1 << 1;
@@ -1225,6 +1230,8 @@ impl Presentation {
         // SAFETY: a live proxy swap chain; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
         let (screen, render, flags) = key;
+        let hdr10 = self.hdr10();
+        let flags = if hdr10 { flags | HDR_FLAG } else { flags };
         let ml = if ml_enabled() && !ML_UNAVAILABLE.load(Ordering::Relaxed) {
             log_providers(self.api.query, device.as_raw());
             let id = ml_provider(self.api.query, device.as_raw());
@@ -1262,7 +1269,7 @@ impl Presentation {
             flags,
             display: screen,
             max_render: render,
-            format: RGBA8_UNORM,
+            format: if hdr10 { RGB10A2_UNORM } else { RGBA8_UNORM },
         };
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
@@ -1412,6 +1419,8 @@ fn direct_failure(code: u32, what: &str) {
 
 pub(crate) struct Direct {
     latency: String,
+    /// The swap chain's format: RGBA8, or RGB10A2 (HDR10, PQ) with [`crate::host::hdr`].
+    format: DXGI_FORMAT,
     /// Set by a prepare until its dispatch takes it.
     pending: Option<(u64, bool)>,
     scene: Option<ID3D12Resource>,
@@ -1436,6 +1445,7 @@ pub(crate) const REAL_STATE: windows::Win32::Graphics::Direct3D12::D3D12_RESOURC
 fn display_texture(
     host: &crate::host::Host,
     display: [u32; 2],
+    format: DXGI_FORMAT,
     flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
     state: D3D12_RESOURCE_STATES,
     what: &str,
@@ -1457,7 +1467,7 @@ fn display_texture(
                 Height: display[1],
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: format,
                 SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -1498,12 +1508,18 @@ impl Presentation {
             return None;
         }
         let api = API.get()?;
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
+        let hdr10 = crate::host::hdr()
+            && desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM;
+        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && !hdr10 {
             tracing::warn!(
                 format = desc.Format.0,
-                "FidelityFX frame generation (direct): only an RGBA8 swap chain; presenting without it"
+                "FidelityFX frame generation (direct): only an RGBA8 or HDR10 swap chain; presenting without it"
             );
             return None;
+        }
+        if hdr10 {
+            tracing::info!(nits = crate::host::hdr_nits(),
+                "FidelityFX frame generation (direct): HDR10 (PQ, BT.2020) frames");
         }
         // vkd3d-proton's limit counts presents (two per frame here), and a block stalls every submission.
         const LATENCY: &str = "VKD3D_SWAPCHAIN_LATENCY_FRAMES";
@@ -1527,6 +1543,7 @@ impl Presentation {
             proxy: None,
             direct: Some(Direct {
                 latency,
+                format: desc.Format,
                 pending: None,
                 scene: None,
                 generated: None,
@@ -1555,6 +1572,13 @@ impl Presentation {
         })
     }
 
+    /// Direct frames in HDR10 (RGB10A2, PQ).
+    fn hdr10(&self) -> bool {
+        self.direct.as_ref().is_some_and(|d| {
+            d.format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM
+        })
+    }
+
     /// G's bars are cleared here when the frame moved, as the generator writes only `rect`.
     pub(crate) fn real_texture(&self) -> Option<ID3D12Resource> {
         self.direct.as_ref()?.real.clone()
@@ -1579,15 +1603,17 @@ impl Presentation {
         if stale(&d.scene) || stale(&d.generated) || stale(&d.real) {
             let read = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
             let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            d.scene = display_texture(host, display, target, read, "scene");
+            let format = d.format;
+            d.scene = display_texture(host, display, format, target, read, "scene");
             d.generated = display_texture(
                 host,
                 display,
+                format,
                 target | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 read,
                 "generated",
             );
-            d.real = display_texture(host, display, target, REAL_STATE, "real");
+            d.real = display_texture(host, display, format, target, REAL_STATE, "real");
             d.cleared = None;
         }
         let textures = DirectTextures {
@@ -1631,14 +1657,16 @@ impl Presentation {
         let Some((id, reset)) = self.direct.as_mut().and_then(|d| d.pending.take()) else {
             return false;
         };
+        let hdr10 = self.hdr10();
         let Some(g) = &self.generator else {
             return false;
         };
+        let format = if hdr10 { RGB10A2_UNORM } else { RGBA8_UNORM };
         let texture = |r: &ID3D12Resource, usage| Resource {
             resource: r.as_raw(),
             description: [
                 TEXTURE_2D,
-                RGBA8_UNORM,
+                format,
                 display[0],
                 display[1],
                 1,
@@ -1660,8 +1688,12 @@ impl Presentation {
             output: [texture(output, FFX_USAGE_UAV), empty, empty, empty],
             count: 1,
             reset,
-            transfer: 0,
-            luminance: [0.0, 0.0],
+            transfer: if hdr10 { TRANSFER_PQ } else { 0 },
+            luminance: if hdr10 {
+                [0.0001, crate::host::hdr_nits()]
+            } else {
+                [0.0, 0.0]
+            },
             rect: rect.map(|v| v as i32),
             id,
         };
@@ -2063,6 +2095,7 @@ impl Presentation {
             self.ui_texture = Some(display_texture(
                 host,
                 display,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                 "interface plane",

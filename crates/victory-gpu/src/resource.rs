@@ -1516,6 +1516,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
     if !same && r.desc.sample_count <= 1 {
+        alias_back_mark(other, &o.desc, &r.desc);
         // What shaders wrote there is on the card in the other texture; this
         // one is filled from title memory, which they never reached. Each
         // kind of pair is said once.
@@ -1540,6 +1541,108 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         }
     }
     same.then_some(other)
+}
+
+/// `VICTORY_ALIAS_BACK=1` (off by default): textures the host writes that a
+/// view of another shape is placed over ([`alias_of`]'s "not like it" pairs).
+/// The title bakes some textures on the GPU into one format and samples them
+/// through a view of another (RGBA8 targets read as BC7 colour or BC5 normal
+/// views: skin and clothing seen as coloured pixel noise). The view is filled
+/// from title memory, which the GPU's writes never reach; with the switch, the
+/// written texture is copied back into title memory in the console's layout
+/// whenever a list writes it ([`crate::texback`]), and the view's next refresh
+/// reads what the GPU left there, as on the console. Only square power-of-two
+/// targets up to 4096 are taken: the screen-sized targets that views of half
+/// size lie in are transient and would cost a read-back every frame.
+#[cfg(windows)]
+static ALIAS_BACK: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(windows)]
+fn alias_back_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_ALIAS_BACK");
+        if on {
+            tracing::info!(
+                "textures the host writes under views of another shape are copied back into title memory (VICTORY_ALIAS_BACK)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+fn alias_back_mark(target: This, desc: &ResourceDesc, view: &ResourceDesc) {
+    const TEXTURE_2D: u32 = 3;
+    const DEPTH: u32 = 0x2;
+    if !alias_back_on()
+        || desc.dimension != TEXTURE_2D
+        || desc.flags & DEPTH != 0
+        || desc.sample_count > 1
+        || desc.depth_or_array_size != 1
+        || desc.width != u64::from(desc.height)
+        || !desc.width.is_power_of_two()
+        || desc.width > 4096
+        // The same texels read in another format (a GPU bake sampled through
+        // a block-compressed view) only: a view of another size there is a
+        // texture the title streamed into memory a target used to have, and
+        // copying the target back would overwrite it (dark blocks on water
+        // and ground: a 2048x2048 BC1 texture over an old 1024x1024 target).
+        || view.width != desc.width
+        || view.height != desc.height
+    {
+        return;
+    }
+    if ALIAS_DROPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(target as usize))
+    {
+        return;
+    }
+    let mut set = ALIAS_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    if set.len() < 4096 && set.insert(target as usize) {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(
+                texture = ?target,
+                width = desc.width,
+                format = desc.format,
+                marked = n,
+                "a texture the host writes under a view of another shape: its writes are copied back into title memory (VICTORY_ALIAS_BACK)"
+            );
+        }
+    }
+}
+
+/// `this` is copied back no more: the title put other bytes in its memory.
+#[cfg(windows)]
+pub(crate) fn alias_back_drop(this: This) {
+    let mut set = ALIAS_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    set.remove(&(this as usize));
+    // Not marked again by a later view over it.
+    let mut dropped = ALIAS_DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if dropped.len() < 65536 {
+        dropped.insert(this as usize);
+    }
+}
+
+#[cfg(windows)]
+static ALIAS_DROPPED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether the host-written texture `this` is copied back for the views of
+/// another shape placed over it (`VICTORY_ALIAS_BACK`, [`alias_back_mark`]).
+#[cfg(windows)]
+pub(crate) fn alias_back_wanted(this: This) -> bool {
+    alias_back_on()
+        && !this.is_null()
+        && ALIAS_BACK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(this as usize))
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
