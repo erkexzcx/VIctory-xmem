@@ -1471,6 +1471,7 @@ pub fn span(at: usize, len: usize) {
     };
     let mut state = um.state();
     state.spans.insert(at, len);
+    reach_span(at, Some(len));
     recover(&state, at, len);
     drop(state);
     tracing::debug!(
@@ -1491,6 +1492,7 @@ pub fn span_gone(at: usize) {
         gone = len;
     }
     if let Some(len) = state.spans.remove(&at) {
+        reach_span(at, None);
         recover(&state, at, len);
         gone = gone.max(len);
     }
@@ -1639,15 +1641,15 @@ fn covered(state: &State, start: usize, end: usize) -> bool {
 }
 
 pub(crate) fn reach(at: u64) -> u64 {
-    let Some(um) = get() else {
-        return 0;
-    };
-    let state = um.state();
-    if state.mirrors.is_empty() {
+    // Not under the state's lock: `map` and `unalias` hold it across the
+    // driver's map and unmap (up to ~20 ms while the title streams), and
+    // this is asked from the title's list calls, which stalled on it.
+    if !ANY_MIRROR.load(Ordering::Acquire) {
         return 0;
     }
+    let spans = REACH_SPANS.read().unwrap_or_else(|e| e.into_inner());
     let mut end = at as usize;
-    while let Some((&base, &len)) = state.spans.range(..=end).next_back() {
+    while let Some((&base, &len)) = spans.range(..=end).next_back() {
         if end >= base + len {
             break;
         }
@@ -1668,6 +1670,22 @@ pub fn refuse() {
             "unified memory: title memory the driver could not back; what is asked for from here on is shown to the card as zeros"
         );
     }
+}
+
+/// Whether any chunk is mirrored ([`reach`]'s `state.mirrors` not empty).
+static ANY_MIRROR: AtomicBool = AtomicBool::new(false);
+
+/// A copy of `state.spans`, changed with it under the state's lock, for
+/// [`reach`] to read without that lock.
+static REACH_SPANS: std::sync::RwLock<BTreeMap<usize, usize>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+pub(crate) fn reach_span(at: usize, len: Option<usize>) {
+    let mut spans = REACH_SPANS.write().unwrap_or_else(|e| e.into_inner());
+    match len {
+        Some(len) => spans.insert(at, len),
+        None => spans.remove(&at),
+    };
 }
 
 pub(crate) fn piece_end(start: u64) -> u64 {
@@ -1715,6 +1733,7 @@ fn mirror_piece(state: &mut State, chunk: usize) -> Option<()> {
             }
             crate::records::mirrored(chunk, &buffer, bytes as u64);
             state.mirrors.insert(chunk, (heap, buffer, gpu));
+            ANY_MIRROR.store(true, Ordering::Release);
             card_reaches(state);
             Some(())
         }

@@ -74,6 +74,7 @@ pub(crate) fn cpu_pointer(at: u64, len: u64, site: &'static str) {
         .map(|(&b, &n)| (b, n))
         .collect();
     for (base, bytes) in affected {
+        super::reach_span(base, Some(bytes));
         if state.spans.insert(base, bytes).is_none() {
             recover(&state, base, bytes);
         }
