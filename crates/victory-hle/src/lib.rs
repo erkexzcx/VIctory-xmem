@@ -29,6 +29,9 @@ pub use victory_gpu::console;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 
+/// Streamed geometry copied to the card (`VICTORY_GEOMETRY_ON_CARD`).
+#[cfg(windows)]
+pub use victory_gpu::geometry_card;
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.

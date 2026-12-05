@@ -436,6 +436,10 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+        // Streamed geometry copied once to the card (VICTORY_GEOMETRY_ON_CARD,
+        // off without it).
+        // SAFETY: as above.
+        unsafe { victory_hle::geometry_card::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

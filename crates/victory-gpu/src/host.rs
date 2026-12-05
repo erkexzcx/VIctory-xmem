@@ -8134,6 +8134,7 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
+            crate::geometry_card::line();
             let native =
                 [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
             let graphics =

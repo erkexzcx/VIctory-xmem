@@ -241,6 +241,13 @@ VICTORY_PAGES_SEEN=
 # label: Compact texture memory
 VICTORY_POOL_MOVE=
 
+# Copy the title's streamed geometry once to the card instead of reading it
+# over the bus at every draw (1; views: only views read the copies). Off by
+# default.
+# choices: 1|views
+# label: Streamed geometry on the card
+VICTORY_GEOMETRY_ON_CARD=
+
 # How title memory on the card is read: 0 by the CPU itself, 1 by the card's
 # copies; unset, by copies only where the CPU reads it under 1000 MB/s.
 # label: Video memory read mode

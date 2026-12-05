@@ -493,6 +493,28 @@ pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     Some(at)
 }
 
+/// Title memory of ours that lies in the card's memory, at an address the
+/// card reads like any title memory (`crate::geometry_card`): `None` where
+/// the card's room for title memory has not `bytes` left. Never given back. Memory the driver placed in RAM after all is
+/// kept unused (said) and `None` returned.
+pub(crate) fn own_card(bytes: usize) -> Option<usize> {
+    let um = get()?;
+    let bytes = bytes.next_multiple_of(CELL);
+    if !um.card_room(bytes as u64) {
+        return None;
+    }
+    let at = own(bytes, true)?;
+    if !resident(at, bytes) {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            mb = bytes >> 20,
+            "unified memory: memory of ours asked on the card came in RAM; left unused"
+        );
+        return None;
+    }
+    Some(at)
+}
+
 fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     assert_eq!(size_of::<T>(), size_of::<usize>());
     let at = unsafe { GetProcAddress(library, name.as_ptr().cast()) }?;

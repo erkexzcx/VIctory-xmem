@@ -67,6 +67,8 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_KICK_SPLIT` | unset | 0, 32, 64, 128 (pages) | Sends a paging pass's moves to the driver in chunks of at most so many 64 KiB pages instead of all at once, so no single move holds the card's page tables for long. Paging only |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
+| `VICTORY_GEOMETRY_ON_CARD` | unset | 1, views | Copies each buffer the title places from its streaming heap (vertex, index, meshlet and instance data, final once placed) once into card memory and points the card at the copy; the title's CPU keeps its own bytes. `views`: the root views the title sets from a buffer's CPU address keep reading it over the bus. Refuses, and says so, on any build but Series X 1.0.2.1. Counts in the `stats: geometry on card` line. Off by default |
+| `VICTORY_GEOMETRY_ON_CARD_MB` | `1024` | 128 and up | Card memory for those copies at most, in MiB (taken 128 at a time, within the card's room for title memory) |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |
