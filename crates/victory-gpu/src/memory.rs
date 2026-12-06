@@ -346,11 +346,26 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// Bumped whenever anything [`ready`] reads of [`MEMORY`] changes: the
 /// frame, the pendings it drains, the pages, copies, card pages, stretches
 /// and faults it keeps, or the memory itself new. Every change comes
-/// through [`ready`] or a deferred land (the only two locks of `MEMORY`),
+/// through [`ready`], [`faults_address`] (the memory new) or a deferred land,
 /// so a per-list memo at the epoch answers for a call that finds them all
 /// already made (`VICTORY_MEMO=1`).
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MEMO_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The faults buffer's address, for a shader that notes into it
+/// (`SLOT_FAULTS`) but does not read title memory by address, as a loop
+/// probe's counts in any shader do ([`ready`] gives it to the others); the
+/// memory is made here if no shader has needed it yet. Left unset, the root
+/// view keeps whatever an earlier pipeline put there, and the notes land in
+/// that memory (title memory shown read-only: the card faults).
+pub(crate) fn faults_address() -> Option<u64> {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+        EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    guard.as_ref().map(|m| m.faults.2)
+}
 
 /// What a list's last slow [`ready`] answered, and what it answered for.
 pub(crate) struct Memo {

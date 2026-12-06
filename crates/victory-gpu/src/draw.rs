@@ -2429,16 +2429,24 @@ impl State {
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
-                    // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
+                    // Ours: where shaders note the pages they found empty
+                    // (and a probe its counts, in a shader that reads no
+                    // title memory by address: it has no `memory`).
+                    let Some(faults) = memory
+                        .as_ref()
+                        .map(|m| m.faults)
+                        .or_else(crate::memory::faults_address)
+                    else {
+                        once!("a shader notes into the faults buffer, which could not be made: the draw is dropped");
+                        return false;
+                    };
+                    // SAFETY: an open list; the buffer lives as long as the
+                    // process.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootUnorderedAccessView(param, faults);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, faults);
                         }
                     }
                     continue;
