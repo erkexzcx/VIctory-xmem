@@ -4157,6 +4157,32 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_on_exec_alone_stays_the_lanes() {
+        // SCC of a mask operation on EXEC asks whether any lane runs: no lane's own
+        // condition, so a lane outside EXEC still goes its own way
+        let p = build(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x8780_7E7E, // s_and_b64 s[0:1], exec, exec
+                0xBF84_0001, // s_cbranch_scc0 -> 16
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,    // 16
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch {
+            when,
+            taken: 2,
+            not_taken: 1,
+        } = s.exits[0]
+        else {
+            panic!("{:?}", s.exits)
+        };
+        assert_eq!(s.bools.support(when).len(), 1, "the lane's EXEC bit");
+    }
+
+    #[test]
     fn a_mask_whose_high_dword_is_rewritten_is_not_the_compare() {
         for reader in [
             0x0202_0480, // v_cndmask_b32 v1, 0, v2, vcc
