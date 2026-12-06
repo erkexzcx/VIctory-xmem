@@ -518,6 +518,40 @@ static SPLIT_DISPATCHES_OFF: crate::capture::Live = crate::capture::Live::new(
     "VICTORY_INDIRECT_SPLIT_DISPATCHES turned off",
 );
 
+/// `VICTORY_INDIRECT_SPLIT_IN_PLACE` (on unless `0`): an execution whose
+/// record is read in place (from the title's memory) is not served by a
+/// batch opened before a shader of any stage that writes buffers, draws'
+/// too: the batch's pass read the record where it was recorded, before
+/// that shader could write it. The new batch's pass waits for those
+/// writes. The title's shadow passes write records the ray-traced shadow
+/// and trace dispatches then read in place; served from the earlier batch,
+/// those ran with another frame's record and tree and plant shadows
+/// dropped out every 3 to 4 frames (upstream #445, #287).
+fn split_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_INDIRECT_SPLIT_IN_PLACE").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!(
+                "in-place indirect records are not re-clamped after shader writes (VICTORY_INDIRECT_SPLIT_IN_PLACE=0)"
+            );
+        }
+        on
+    });
+    #[cfg(feature = "diagnostics")]
+    if on && SPLIT_IN_PLACE_OFF.on() {
+        return false;
+    }
+    on
+}
+
+/// Diagnostics: `split-in-place-off`: [`split_in_place`] off.
+#[cfg(feature = "diagnostics")]
+static SPLIT_IN_PLACE_OFF: crate::capture::Live = crate::capture::Live::new(
+    "split-in-place-off",
+    "VICTORY_INDIRECT_SPLIT_IN_PLACE turned off",
+);
+
 /// Batches opened anew for a draw record after a compute write
 /// ([`split_after_write`]), since the last line.
 static SPLITS: AtomicU64 = AtomicU64::new(0);
@@ -5962,9 +5996,14 @@ impl State {
         // black). A new batch, after a wait for those writes.
         // (Dispatches, kind 2, as before: re-batching them cost ~30 %.)
         let wrote = self.batch.as_ref().map_or(0, |b| b.wrote);
+        // Records read in place are read by the batch's pass where it is
+        // recorded, from the title's memory: a shader of any stage recorded
+        // since may have written them ([`split_in_place`]).
+        let in_place = args.in_place() && split_in_place();
         let split = split_after_write()
             && (splits_after(kind, wrote)
-                || (kind == 2 && wrote & crate::waits::COMPUTE != 0 && split_dispatches()));
+                || (kind == 2 && wrote & crate::waits::COMPUTE != 0 && split_dispatches())
+                || (in_place && wrote != 0));
         if split {
             self.batch = None;
             SPLITS.fetch_add(1, Ordering::Relaxed);
@@ -5991,7 +6030,12 @@ impl State {
         // the writes were done. The wait costs little: the pass is
         // followed by a wait for every compute shader before it anyway
         // (`waits::CLAMPED`).
-        let wait = self.unwaited & crate::waits::COMPUTE;
+        let wait = self.unwaited
+            & if in_place {
+                crate::waits::SHADERS
+            } else {
+                crate::waits::COMPUTE
+            };
         #[cfg(feature = "diagnostics")]
         let wait = if BATCH_WAIT.on() { crate::waits::SHADERS } else { wait };
         if wait != 0 && !split {
