@@ -635,6 +635,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// Typed descriptor/VA root bindings currently held by the host list
+    /// (graphics, compute); active only when `VICTORY_ROOT_BIND_CACHE=1`.
+    root_binds: RootBindCache,
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1083,6 +1086,100 @@ pub(crate) static HEAP_TEXTURES_OVERDUE_PEAK: AtomicU64 = AtomicU64::new(0);
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Skip redundant typed descriptor/VA root bindings when the host list already
+/// holds the exact same `(kind, value)` under the active root signature and
+/// descriptor heaps (`VICTORY_ROOT_BIND_CACHE=1`; off by default).
+fn root_bind_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_ROOT_BIND_CACHE");
+        if on {
+            tracing::info!(
+                "draw: typed root-binding cache enabled (VICTORY_ROOT_BIND_CACHE=1)"
+            );
+        }
+        on
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RootBindKind {
+    Empty = 0,
+    Cbv = 1,
+    Srv = 2,
+    Uav = 3,
+    Table = 4,
+}
+
+/// Separate graphics (`[0]`) and compute (`[1]`) caches of typed descriptor/VA
+/// root bindings (`[u64; 64]` each).
+struct RootBindCache {
+    vals: [[u64; 64]; 2],
+    kinds: [[RootBindKind; 64]; 2],
+}
+
+impl Default for RootBindCache {
+    fn default() -> Self {
+        Self {
+            vals: [[0; 64]; 2],
+            kinds: [[RootBindKind::Empty; 64]; 2],
+        }
+    }
+}
+
+impl RootBindCache {
+    #[inline]
+    fn invalidate_all(&mut self) {
+        self.kinds = [[RootBindKind::Empty; 64]; 2];
+        self.vals = [[0; 64]; 2];
+    }
+
+    #[inline]
+    fn invalidate(&mut self, compute: bool) {
+        let i = usize::from(compute);
+        self.kinds[i] = [RootBindKind::Empty; 64];
+        self.vals[i] = [0; 64];
+    }
+
+    #[inline]
+    fn invalidate_param(&mut self, compute: bool, param: u32) {
+        let p = param as usize;
+        if p < 64 {
+            let i = usize::from(compute);
+            self.kinds[i][p] = RootBindKind::Empty;
+            self.vals[i][p] = 0;
+        }
+    }
+
+    /// Returns `true` when the D3D12 root-bind call must be emitted.
+    #[inline]
+    fn should_bind(
+        &mut self,
+        enabled: bool,
+        compute: bool,
+        param: u32,
+        kind: RootBindKind,
+        val: u64,
+    ) -> bool {
+        if !enabled {
+            return true;
+        }
+        let p = param as usize;
+        if p >= 64 {
+            return true;
+        }
+        let i = usize::from(compute);
+        if self.kinds[i][p] == kind && self.vals[i][p] == val {
+            return false;
+        }
+        self.kinds[i][p] = kind;
+        self.vals[i][p] = val;
+        true
+    }
+}
+
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -1419,6 +1516,7 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_binds.invalidate_all();
         self.host_heaps = [usize::MAX; 2];
     }
 
@@ -1656,6 +1754,7 @@ impl State {
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.root_binds.invalidate_all();
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -2156,6 +2255,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.root_binds.invalidate_all();
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2176,6 +2276,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.root_binds.invalidate(compute);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2198,8 +2299,17 @@ impl State {
                 self.rec_audit(&stage.shader.hash, &t.tables, compute);
             }
             if let Some(param) = stage.page_param {
-                unsafe {
-                    l.SetComputeRootUnorderedAccessView(param, list.write_page_target());
+                let target = list.write_page_target();
+                if self.root_binds.should_bind(
+                    root_bind_cache_on(),
+                    true,
+                    param,
+                    RootBindKind::Uav,
+                    target,
+                ) {
+                    unsafe {
+                        l.SetComputeRootUnorderedAccessView(param, target);
+                    }
                 }
             }
             STORES.set(true);
@@ -2220,6 +2330,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
+                self.root_binds.invalidate(true);
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2342,19 +2453,28 @@ impl State {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     }
                 }
+                self.root_binds.invalidate_param(compute, param);
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
+                            if self.root_binds.should_bind(
+                                root_bind_cache_on(),
+                                compute,
+                                param,
+                                RootBindKind::Srv,
+                                m.directory,
+                            ) {
+                                // SAFETY: an open list; the directory lives as
+                                // long as the process and the list holds it.
+                                unsafe {
+                                    if compute {
+                                        l.SetComputeRootShaderResourceView(param, m.directory);
+                                    } else {
+                                        l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                    }
                                 }
                             }
                         }
@@ -2366,13 +2486,23 @@ impl State {
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                            Some(gpu) => {
+                                if self.root_binds.should_bind(
+                                    root_bind_cache_on(),
+                                    compute,
+                                    param,
+                                    RootBindKind::Srv,
+                                    gpu,
+                                ) {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             None => {
                                 once!("a shader picks buffers from a view heap that is not set")
                             }
@@ -2413,13 +2543,26 @@ impl State {
                             None,
                         ));
                     }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                    let kind = if srv {
+                        RootBindKind::Srv
+                    } else {
+                        RootBindKind::Cbv
+                    };
+                    if self.root_binds.should_bind(
+                        root_bind_cache_on(),
+                        compute,
+                        param,
+                        kind,
+                        gpu,
+                    ) {
+                        // SAFETY: an open list; the address is in live memory.
+                        unsafe {
+                            match (compute, srv) {
+                                (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                                (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                                (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                                (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                            }
                         }
                     }
                 }
@@ -2440,13 +2583,21 @@ impl State {
                         once!("a shader notes into the faults buffer, which could not be made: the draw is dropped");
                         return false;
                     };
-                    // SAFETY: an open list; the buffer lives as long as the
-                    // process.
-                    unsafe {
-                        if compute {
-                            l.SetComputeRootUnorderedAccessView(param, faults);
-                        } else {
-                            l.SetGraphicsRootUnorderedAccessView(param, faults);
+                    if self.root_binds.should_bind(
+                        root_bind_cache_on(),
+                        compute,
+                        param,
+                        RootBindKind::Uav,
+                        faults,
+                    ) {
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, faults);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, faults);
+                            }
                         }
                     }
                     continue;
@@ -3138,12 +3289,20 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if self.root_binds.should_bind(
+            root_bind_cache_on(),
+            compute,
+            param,
+            RootBindKind::Table,
+            handle.ptr,
+        ) {
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -3220,12 +3379,20 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe {
-            if compute {
-                list.list.SetComputeRootDescriptorTable(param, handle);
-            } else {
-                list.list.SetGraphicsRootDescriptorTable(param, handle);
+        if self.root_binds.should_bind(
+            root_bind_cache_on(),
+            compute,
+            param,
+            RootBindKind::Table,
+            handle.ptr,
+        ) {
+            // SAFETY: an open list; the slot is in the bound view heap.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
             }
         }
         true
@@ -4617,6 +4784,7 @@ impl State {
                     list.list
                         .SetComputeRoot32BitConstant(param, threads[0], word)
                 };
+                self.root_binds.invalidate_param(true, param);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4670,6 +4838,7 @@ impl State {
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.root_binds.invalidate(true);
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -4960,6 +5129,7 @@ impl State {
         if done {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.root_binds.invalidate(true);
         }
     }
 
@@ -5832,10 +6002,18 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.barriers(&[crate::indirect::uav_barrier()]) };
         }
-        let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
+        let opened = crate::indirect::open_batch(
+            list,
+            (id, &args.buffer),
+            &argument_copies(args),
+            wait,
+        );
+        // `open_batch` may invoke `list.budget()`, which binds its own compute root
+        // signature before `indirect_scratch` can fail; clear compute bindings on both paths.
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.root_binds.invalidate(true);
+        let (mut table, scratch) = opened?;
         // On a list of states the pass waits for every shader write before
         // it (`open_batch`).
         self.unwaited &= if precise { !wait } else { 0 };
@@ -6053,6 +6231,11 @@ impl State {
                         (kind, step, records),
                     )
                 };
+                // `bound` / `budget` may bind an internal compute root signature even
+                // when scratch allocation fails; clear compute bindings on both paths.
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                self.root_binds.invalidate(true);
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -6065,8 +6248,6 @@ impl State {
                 } else {
                     0
                 };
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -6777,6 +6958,57 @@ mod record_hash_tests {
             (0..n).for_each(|i| few.push(n - i));
             assert_eq!(few.to_vec(), (0..n).map(|i| n - i).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn root_bind_cache_typed_and_invalidation_paths() {
+        use super::{RootBindKind, State};
+        let mut s = State::default();
+
+        // 1. Default OFF: never skips and never populates cache.
+        assert!(s.root_binds.should_bind(false, false, 2, RootBindKind::Cbv, 0x1000));
+        assert!(s.root_binds.should_bind(false, false, 2, RootBindKind::Cbv, 0x1000));
+
+        // 2. Enabled: first bind misses, identical typed bind hits.
+        assert!(s.root_binds.should_bind(true, false, 2, RootBindKind::Cbv, 0x1000));
+        assert!(!s.root_binds.should_bind(true, false, 2, RootBindKind::Cbv, 0x1000));
+
+        // 3. Typed separation: same value + param with different kind must miss.
+        assert!(s.root_binds.should_bind(true, false, 2, RootBindKind::Srv, 0x1000));
+        assert!(!s.root_binds.should_bind(true, false, 2, RootBindKind::Srv, 0x1000));
+        assert!(s.root_binds.should_bind(true, false, 2, RootBindKind::Uav, 0x1000));
+        assert!(s.root_binds.should_bind(true, false, 2, RootBindKind::Table, 0x1000));
+
+        // 4. Separate gfx [0] and compute [1] caches, plus val==0 vs Empty.
+        assert!(s.root_binds.should_bind(true, true, 2, RootBindKind::Table, 0));
+        assert!(!s.root_binds.should_bind(true, true, 2, RootBindKind::Table, 0));
+        assert!(!s.root_binds.should_bind(true, false, 2, RootBindKind::Table, 0x1000));
+
+        // 5. Out-of-range param (>= 64) always binds safely.
+        assert!(s.root_binds.should_bind(true, false, 64, RootBindKind::Cbv, 0x2000));
+        assert!(s.root_binds.should_bind(true, false, 64, RootBindKind::Cbv, 0x2000));
+
+        // 6. Direct root-constant write invalidation clears only that param on that pipeline.
+        assert!(s.root_binds.should_bind(true, true, 5, RootBindKind::Srv, 0x5000));
+        s.root_binds.invalidate_param(true, 2);
+        assert!(s.root_binds.should_bind(true, true, 2, RootBindKind::Table, 0));
+        assert!(!s.root_binds.should_bind(true, true, 5, RootBindKind::Srv, 0x5000));
+        assert!(!s.root_binds.should_bind(true, false, 2, RootBindKind::Table, 0x1000));
+
+        // 7. Compute root-sig change / internal pass clears compute only, keeps graphics.
+        s.root_binds.invalidate(true);
+        assert!(s.root_binds.should_bind(true, true, 5, RootBindKind::Srv, 0x5000));
+        assert!(!s.root_binds.should_bind(true, false, 2, RootBindKind::Table, 0x1000));
+
+        // 8. SetDescriptorHeaps / external_compute clears both graphics and compute.
+        s.external_compute();
+        assert!(s.root_binds.should_bind(true, false, 2, RootBindKind::Table, 0x1000));
+        assert!(s.root_binds.should_bind(true, true, 5, RootBindKind::Srv, 0x5000));
+
+        // 9. List reset clears both graphics and compute.
+        s.reset(std::ptr::null());
+        assert!(s.root_binds.should_bind(true, false, 2, RootBindKind::Table, 0x1000));
+        assert!(s.root_binds.should_bind(true, true, 5, RootBindKind::Srv, 0x5000));
     }
 }
 
