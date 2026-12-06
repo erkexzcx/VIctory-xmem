@@ -320,6 +320,16 @@ VICTORY_KEEP_HOST_BUFFERS=
 # label: Texture refresh at pick
 VICTORY_PICK_REFRESH_AHEAD=
 
+# Start a pipeline met for the first time when the game binds it in a list it
+# is recording, not at its first draw. Experimental.
+# label: Start pipelines at bind
+VICTORY_PIPELINE_KICK=
+
+# Make a pipeline a frame waits for below normal priority, not at the lowest.
+# Experimental.
+# label: Raise waited-for pipelines
+VICTORY_PIPELINE_BOOST=
+
 # With submissions sent ahead (frame generation), the once-a-second sweep waits
 # for the card to drain every 1.5 s, as before. Off: it runs behind flights.
 # label: Drain the card for the sweep

@@ -698,6 +698,20 @@ fn native_ab_selected(base: &str, native: &str) -> bool {
     !named(&live.leave) && (live.all || named(&live.take))
 }
 
+/// List method, at the title's call (`crate::list::thin`): the title binds
+/// `this` in a list it is recording. With `VICTORY_PIPELINE_KICK=1` its host
+/// pipeline is started now if it is neither made nor asked for, and not
+/// waited for ([`make::kick`]): by the time the threads that translate the
+/// list reach its first draw it is being made, beside the others the frame
+/// binds for the first time.
+#[cfg(windows)]
+pub(crate) fn kick(this: This) {
+    if this.is_null() || !make::kick_on() {
+        return;
+    }
+    make::kick(&pipeline(this).host);
+}
+
 #[cfg(windows)]
 pub(crate) fn create_native_graphics(
     key: u64,

@@ -601,6 +601,7 @@ fn new_list(
     #[cfg(windows)]
     if thin::on() {
         let mut list = boxed(kind, pipeline, true);
+        crate::pipeline::kick(pipeline);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     }

@@ -591,6 +591,14 @@ fn record(handle: u64) -> [u64; RECORD] {
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
+/// The title binds a pipeline: its host pipeline may start now
+/// (`crate::pipeline::kick`), while the calls before its first draw are
+/// still to be translated; the bind is written down as the others are.
+extern "system" fn set_pipeline_ahead(this: This, pipeline: This) {
+    crate::pipeline::kick(pipeline);
+    set_pipeline(this, pipeline);
+}
+
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
@@ -601,6 +609,7 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
     }
     // SAFETY: the title passes one of our lists.
     let kind = unsafe { (*this.cast::<List>()).kind };
+    crate::pipeline::kick(pipeline);
     front(this).begin(kind, pipeline);
     S_OK
 }
@@ -1010,7 +1019,7 @@ const MINE: [(usize, *const ()); 50] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, set_pipeline_ahead as *const ()),
     (26, barrier as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
