@@ -844,6 +844,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     // by index (`s_add_u32 addr, s[n-2], index * 32`). Taken as such where
     // no listed parameter covers them.
     let user_sgprs = ((u32_at(packet, PACKET_RSRC2)? >> 1) & 0x1F) as u8;
+    constants_end_at(&mut layout, user_sgprs);
     let covered = |layout: &[RootParam], r: u8| {
         layout
             .iter()
@@ -960,6 +961,23 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }),
         code: code.to_vec(),
     })
+}
+
+/// Root constants end at the last user SGPR. The records size them by their descriptor dwords
+/// (`e[20]`: 4 for a block the code reads one or two dwords of), and the SGPRs after the user
+/// ones are the hardware's: a compute program's thread-group ids. Taken as root constants, the
+/// group id read as one (c7fd991b910dc7fe's 0x218 version: its tile index in s7 came out as
+/// constant dword 1, every group shading one tile, the rest of the water left from earlier
+/// frames).
+fn constants_end_at(layout: &mut [RootParam], user_sgprs: u8) {
+    for p in layout.iter_mut() {
+        if p.root == RootType::Constants
+            && p.user_data < user_sgprs
+            && u32::from(p.user_data) + p.sgprs > u32::from(user_sgprs)
+        {
+            p.sgprs = u32::from(user_sgprs - p.user_data);
+        }
+    }
 }
 
 /// The root parameters and resources a program's metadata records list (0x41 a resource, 0x42 a
@@ -1701,6 +1719,7 @@ fn fspx_graphics(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     // checked for these stages against the code's heap loads (`p4_gfx --heaps`; the USER_SGPR
     // count is the stage's RSRC2).
     let rsrc2 = r(if r(0)? == 0 { 5 } else { 8 })?;
+    constants_end_at(&mut layout, ((rsrc2 >> 1) & 0x1f) as u8);
     if let Ok(f) = entry(FSPX_ROOT_FLAGS).and_then(|b| u32_at(b, 0)) {
         heaps_from_flags(&mut layout, ((rsrc2 >> 1) & 0x1f) as u8, f)?;
     }
