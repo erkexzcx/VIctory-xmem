@@ -7682,7 +7682,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             }
             // The pages read go down to the PC's memory, where the next
             // read is a hundred times faster.
-            crate::um::residency::read_through(src as usize, len);
+            crate::um::residency::note_cpu_access(src as usize, len);
             return whole;
         }
         return unsafe { crate::safecopy::copy(dst, src, len) };

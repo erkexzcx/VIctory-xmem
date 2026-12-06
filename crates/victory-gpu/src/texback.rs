@@ -386,6 +386,11 @@ pub(crate) fn flush() {
     }
 }
 
+fn prefer_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_RAM"))
+}
+
 fn put(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
@@ -474,6 +479,11 @@ fn put(back: &Back) {
         let mut last = LAST_PUT.lock().unwrap_or_else(|e| e.into_inner());
         last.retain(|e| e.0 != back.ticket.owner);
         last.push((back.ticket.owner, at, end, hash));
+    }
+    if prefer_ram() && crate::um::touches_card(at, size) {
+        // The current readback is complete. Let the usual residency worker
+        // move the pages asynchronously before future writes.
+        crate::um::residency::note_cpu_access(at, size);
     }
     if back.ticket.valid.load(Ordering::Acquire) {
         KEPT.lock()

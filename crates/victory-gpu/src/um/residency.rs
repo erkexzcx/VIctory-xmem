@@ -23,7 +23,7 @@ const WAVE: u64 = 2;
 /// 4 GB of the card the title may hold: minutes to follow a scene cut.
 const MOST: usize = 512;
 /// Pages that go down in a wave for a touch of the title's or a read of ours
-/// ([`read_through`]): a wave holds `lazy::moving` while its pages move (36
+/// ([`note_cpu_access`]): a wave holds `lazy::moving` while its pages move (36
 /// to 150 us each in run play-1201), and the title's first touches of its
 /// pages wait for it.
 const DOWN_MOST: usize = 512;
@@ -712,8 +712,8 @@ pub(super) fn touched(at: usize) {
 /// its frames whose texture refreshes read 50-140 MB took one to three
 /// seconds.
 /// Pools the title maps write-combined too: the title does not read them,
-/// we do.
-pub(crate) fn read_through(at: usize, len: usize) {
+/// we do. Texture readbacks also request this after writing through VRAM.
+pub(crate) fn note_cpu_access(at: usize, len: usize) {
     if len < READ || !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 {
         return;
     }
@@ -1542,7 +1542,7 @@ fn moves() -> bool {
 /// the end of its span (`lazy::want_onward`, up to 1 GiB), far more than the
 /// card reads. Run play-1201 (RX 7900 XTX) took 46,000 of them up, 2.9 GB at
 /// 8 MB/s for as long as it ran, while the processor read 13.4 GB of title
-/// memory on the card through the BAR ([`read_through`]) and the budget left
+/// memory on the card through the BAR ([`note_cpu_access`]) and the budget left
 /// to the textures' host copies shrank from 20.4 to 17.6 GB. What they gave
 /// where measured: 41.1 to 41.4 fps (RX 9070).
 fn seen_moves() -> bool {
