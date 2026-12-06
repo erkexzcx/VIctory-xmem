@@ -93,6 +93,11 @@ fn main() {
                 s.dxil.len(),
                 s.user_data.len()
             );
+            // `--out OUT`: the translated DXIL, for `dxil-spirv`.
+            if let Some(out) = std::env::args().skip_while(|a| a != "--out").nth(1) {
+                std::fs::write(&out, &s.dxil).expect("write dxil");
+                println!("dxil -> {out}");
+            }
             if std::env::var_os("K_HASH").is_some() {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
