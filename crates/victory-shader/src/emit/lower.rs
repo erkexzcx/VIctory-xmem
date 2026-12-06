@@ -912,15 +912,34 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
 }
 
 pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>> {
+    // Two host waves hold one console wave: a lane read may cross to the other one, which
+    // only meets this one where every lane runs.
+    let halves = p.wave64 && host_max_wave() == 32;
+    let mut pre_consts = None;
     let lane_ops: Vec<usize> = p
         .blocks
         .iter()
         .enumerate()
-        .filter(|(_, block)| {
+        .filter(|&(b, block)| {
+            let lane_op =
+                |x: &crate::ir::Inst| matches!(x.name(), "v_writelane_b32" | "v_readlane_b32");
+            if !block.insts.iter().any(lane_op) {
+                return false;
+            }
+            let sections = if halves {
+                HashMap::new()
+            } else {
+                super::wave::sections_with_consts(p, b, &mut pre_consts)
+            };
             block
                 .insts
                 .iter()
-                .any(|i| matches!(i.name(), "v_writelane_b32" | "v_readlane_b32"))
+                .enumerate()
+                .any(|(i, inst)| match inst.name() {
+                    "v_writelane_b32" => true,
+                    "v_readlane_b32" => halves || !reads_running_lane(block, i, &sections),
+                    _ => false,
+                })
         })
         .map(|(b, _)| b)
         .collect();
@@ -937,6 +956,74 @@ pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>>
         }
     }
     Some(out)
+}
+
+/// Whether the `v_readlane_b32` at `i` of `block` reads a lane that runs it, so the lane form
+/// of the program reads it as the console does (`WaveReadLaneAt` of a running lane) and no
+/// branch around it has to be taken wave-wide. Either it is part of a whole-wave section
+/// (simulated whole, [`super::wave`]) or takes one lane of a VGPR a section left
+/// ([`super::wave::Section::reads`]), or its lane is the first lane of a mask made in this
+/// block by an AND with the EXEC it runs under (`s_and m, x, exec` then `s_ff1 l, m`, as the
+/// compiler reads one value of the running lanes for `WaveActiveAllEqual` or an atomic's
+/// result). An empty mask names no running lane (`s_ff1` gives -1): the idioms only use
+/// what is read in the lanes of that mask, so none. How the read value is used is not checked:
+/// where the mask is empty, a program that keeps it gets 0 here and the wave's last lane on
+/// the console.
+fn reads_running_lane(
+    block: &crate::ir::Block,
+    i: usize,
+    sections: &HashMap<usize, super::wave::Section>,
+) -> bool {
+    let inst = &block.insts[i];
+    let written = inst.writes.first().map(|w| w.1);
+    if sections.iter().any(|(&start, s)| {
+        start < i && i < s.end || s.end < i && written.is_some_and(|w| s.reads.contains_key(&w))
+    }) {
+        return true;
+    }
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let Some(&Operand::Scalar { code, .. }) = v.src.get(1) else {
+        return false;
+    };
+    let (Some(lane), Some(exec)) = (inst.read(Reg::S(code)), inst.read(Reg::S(EXEC))) else {
+        return false;
+    };
+    let writer = |value: Value, before: usize| {
+        block.insts[..before]
+            .iter()
+            .rposition(|x| x.writes.iter().any(|w| w.1 == value))
+    };
+    let Some(f) = writer(lane, i) else {
+        return false;
+    };
+    let ff1 = &block.insts[f];
+    if !matches!(ff1.name(), "s_ff1_i32_b32" | "s_ff1_i32_b64") {
+        return false;
+    }
+    let Fields::Sop { src, .. } = &ff1.fields else {
+        return false;
+    };
+    let Some(&Operand::Scalar { code: m, .. }) = src.first() else {
+        return false;
+    };
+    let Some(mask) = ff1.read(Reg::S(m)) else {
+        return false;
+    };
+    let Some(a) = writer(mask, f) else {
+        return false;
+    };
+    let and = &block.insts[a];
+    let wide = ff1.name() == "s_ff1_i32_b64";
+    matches!(and.name(), "s_and_b32" | "s_and_b64")
+        && and.writes.first().is_some_and(|w| w.1 == mask)
+        && and.read(Reg::S(EXEC)) == Some(exec)
+        && (!wide
+            || ff1
+                .read(Reg::S(m + 1))
+                .is_some_and(|hi| writer(hi, f) == Some(a))
+                && and.read(Reg::S(EXEC + 1)) == inst.read(Reg::S(EXEC + 1)))
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
