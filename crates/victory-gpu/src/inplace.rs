@@ -293,6 +293,8 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    #[cfg(feature = "diagnostics")]
+    crate::writers::note(at, len, crate::writers::Who::Map);
     {
         let mut v = views_mut();
         v.generation.entry(section).or_insert_with(next_version);
@@ -553,6 +555,10 @@ impl WrittenSections {
                     }
                 }
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        for &(start, end) in &notices {
+            crate::writers::note(start as usize, (end - start) as usize, crate::writers::Who::Gpu);
         }
         crate::descriptor::host::texture_writes(notices, "gpu");
     }

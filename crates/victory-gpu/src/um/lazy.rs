@@ -606,6 +606,8 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
     }
     step.end();
     count(BINDS, was.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    crate::writers::note(at, len, crate::writers::Who::Bind);
     Some(ok)
 }
 
@@ -622,6 +624,8 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         return None;
     }
     let mut ok = super::unalias(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::writers::note(at, len, crate::writers::Who::Unbind);
     for (k, &e) in was.iter().enumerate() {
         if e & BOUND != 0 {
             uncount(NOW_BOUND);
@@ -755,6 +759,8 @@ pub(crate) fn materialize(at: usize) -> bool {
     );
     if made {
         count(NOW_REAL, 1);
+        #[cfg(feature = "diagnostics")]
+        crate::writers::note(page << 16, K64, crate::writers::Who::Reveal);
         super::residency::touched(at);
     } else if COUNTS[NOT_MADE].fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::warn!(

@@ -39,6 +39,8 @@ pub(crate) mod dxgi;
 pub mod external;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod writers;
 pub(crate) mod fence;
 pub mod frame;
 #[cfg(windows)]

@@ -1121,6 +1121,64 @@ pub(crate) static HEAP_TEXTURES_OVERDUE_PEAK: AtomicU64 = AtomicU64::new(0);
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Diagnostics: a texture picked by index whose memory a later look found
+/// changed since its upload (`told`: a write the watch reported; else the
+/// title filled it with nothing to tell of it), and where that memory is.
+/// Until that look the slot showed what the upload read.
+#[cfg(feature = "diagnostics")]
+fn note_changed(
+    frame: u64,
+    index: u32,
+    (at, len): (u64, u64),
+    (uploaded, looks): (u64, u8),
+    (was_blank, told, watched): (bool, bool, bool),
+    view: Option<View>,
+) {
+    // Once a texture: those the title writes every frame (a video on a
+    // screen) would fill the log.
+    static SAID: std::sync::Mutex<Option<std::collections::HashSet<(u32, u64)>>> =
+        std::sync::Mutex::new(None);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let said = said.get_or_insert_with(Default::default);
+        if said.len() >= 20_000 || !said.insert((index, at)) {
+            return;
+        }
+    }
+    let (kind, format, wide, high, levels) = match &view {
+        Some(View::Placed(false, resource, desc)) => {
+            ("placed", desc[0], u64::from(resource[4]), resource[6], resource[7])
+        }
+        Some(View::Shader(r, _)) => match crate::resource::texture_kind(*r as This) {
+            Some((wide, high, format)) => ("object", format, wide, high, 0),
+            None => ("object", 0, 0, 0, 0),
+        },
+        _ => ("other", 0, 0, 0, 0),
+    };
+    let start = at as usize;
+    tracing::info!(
+        frame,
+        slot = index,
+        at = format_args!("{at:#x}"),
+        len,
+        since_upload = frame.saturating_sub(uploaded),
+        looks,
+        was_blank,
+        told,
+        watched,
+        kind,
+        format,
+        wide,
+        high,
+        levels,
+        card = crate::um::touches_card(start, len as usize),
+        shown = ?crate::inplace::shown_bytes(start, len as usize),
+        buffer = ?crate::shadow::in_buffer(at, 1),
+        writers = %crate::writers::since(start, len as usize, uploaded),
+        "picked texture found changed after its upload"
+    );
+}
+
 /// Skip redundant typed descriptor/VA root bindings when the host list already
 /// holds the exact same `(kind, value)` under the active root signature and
 /// descriptor heaps (`VICTORY_ROOT_BIND_CACHE=1`; off by default).
@@ -4250,6 +4308,15 @@ impl State {
                 if print == crate::texture::blank_print(len) {
                     HEAP_TEXTURES_BLANK[1].fetch_add(1, Ordering::Relaxed);
                 }
+                #[cfg(feature = "diagnostics")]
+                note_changed(
+                    frame,
+                    index,
+                    (at, len),
+                    (uploaded, looks),
+                    (print == crate::texture::blank_print(len), notified, watch.is_some()),
+                    heap.handle(index).and_then(crate::descriptor::view),
+                );
                 if watch.is_none() {
                     crate::inplace::follow_texture(start, end, true);
                     watch = Some(crate::watch::writes(start, end, false).map_or(0, |(now, _)| now));

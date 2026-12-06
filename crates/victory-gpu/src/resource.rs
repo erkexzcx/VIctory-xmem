@@ -2051,24 +2051,6 @@ pub(crate) fn targets_room_kept() -> u64 {
     )
 }
 
-/// [`room`] as it was at most a tenth of a second ago, for a question
-/// asked of many textures a frame ([`room`] asks the system each time).
-#[cfg(windows)]
-pub(crate) fn room_lately() -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    // The tenth of a second of the last asking, counted from 1, and its
-    // answer in the lowest bit.
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
-    if last >> 1 == tenth {
-        return last & 1 != 0;
-    }
-    let room = room(crate::host::host().and_then(|h| h.video_memory()));
-    LAST.store((tenth << 1) | u64::from(room), Relaxed);
-    room
-}
-
 /// The share of the card's budget, in percent, up to which host copies of
 /// textures picked by index are made ([`room`]). At 90 about a
 /// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of

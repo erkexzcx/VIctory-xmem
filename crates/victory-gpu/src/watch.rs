@@ -341,6 +341,12 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// The number of the last asking so far (`crate::writers`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn asked_so_far() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Journal {
     /// Per page, the asking that last found it written, and its parts'
     /// ([`Shard`]).
@@ -2692,6 +2698,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    #[cfg(feature = "diagnostics")]
+    crate::writers::note(at, len, crate::writers::Who::Kernel);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut made = 0;
     crate::um::lazy::each_pending(at, len, |page| {
@@ -2740,6 +2748,8 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::writers::note(at, len, crate::writers::Who::Card);
     let end = at.saturating_add(len);
     let first = at / BLOCK;
     let last = end.div_ceil(BLOCK);
@@ -2761,6 +2771,8 @@ pub fn stream_completed(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::writers::note(at, len, crate::writers::Who::Storage);
     writing(at, len);
     crate::inplace::texture_write(at, len, "storage");
     crate::um::residency::streamed(at, len);
@@ -2898,6 +2910,8 @@ pub fn title_memory_remapping() -> Remapping {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::writers::note(at, len, crate::writers::Who::Map);
     crate::texback::remapped(at, len);
     open(
         &mut title_memory_changed(at, len),

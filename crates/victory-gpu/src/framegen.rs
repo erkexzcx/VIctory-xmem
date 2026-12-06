@@ -1091,6 +1091,9 @@ impl Presentation {
         // A prepare left without its dispatch by an early exit of the direct path.
         let orphaned = self.direct.as_ref().is_some_and(|d| d.pending.is_some());
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame || orphaned;
+        if input.frame.reset {
+            tracing::info!(frame, "camera cut: the title reset its history");
+        }
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);

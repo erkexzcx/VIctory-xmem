@@ -3958,6 +3958,12 @@ fn read_backs(list: &HostList) {
                         *row,
                     );
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::writers::note(
+                    *at,
+                    rows.saturating_sub(1) * pitch + row,
+                    crate::writers::Who::ReadBack,
+                );
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
                 if walls_trace() && *rows == 1 && *row <= 96 {
@@ -7478,6 +7484,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
+        #[cfg(feature = "diagnostics")]
+        crate::writers::note(dst as usize, len, crate::writers::Who::Copy);
     }
     #[cfg(feature = "diagnostics")]
     let moved = crate::clock::Instant::now();
