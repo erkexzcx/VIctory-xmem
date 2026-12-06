@@ -47,13 +47,16 @@ pub(crate) enum Around<'a> {
     Named(&'a ID3D12GraphicsCommandList7, u8),
 }
 
+/// What a clamp pass is recorded between: on a list of named barriers, a
+/// wait for the shader writes of `stages` before it (none: as recorded);
+/// on another, the scratch buffer's moves, which wait for every write.
 fn around<'a>(
     list: &'a HostList,
     before: impl FnOnce() -> D3D12_RESOURCE_STATES,
-    alone: bool,
+    stages: u8,
 ) -> Around<'a> {
     match list.list.precise() {
-        Some(precise) => Around::Named(precise, if alone { crate::waits::COMPUTE } else { 0 }),
+        Some(precise) => Around::Named(precise, stages),
         None => Around::States(before()),
     }
 }
@@ -482,7 +485,7 @@ fn clamp_into(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
-    let around = around(list, || list.indirect_state(dst), true);
+    let around = around(list, || list.indirect_state(dst), crate::waits::COMPUTE);
     let recorded = record_clamp(c, &list.list, dst, around, budget, src, count, spec, ahead);
     if recorded && matches!(around, Around::States(_)) {
         list.indirect_readable(dst);
@@ -707,14 +710,14 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// buffer) and of the `recent` ones after it. The table to add them to,
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
-/// clamp is not available. `wait`: the pass waits for every earlier compute
-/// write first (on a list of named barriers; the caller records a UAV
-/// barrier on another).
+/// clamp is not available. `wait`: the stages (`crate::waits` bits) whose
+/// earlier shader writes the pass waits for first, on a list of named
+/// barriers (on another it waits for every write).
 pub(crate) fn open_batch(
     list: &HostList,
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
-    wait: bool,
+    wait: u8,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -3710,7 +3713,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     &list,
                     (1, &sources[0]),
                     &[(1, sources[0].clone()), (2, sources[1].clone())],
-                    false,
+                    0,
                 )
                 .unwrap();
                 // SAFETY: an open list; the worker's root signature and

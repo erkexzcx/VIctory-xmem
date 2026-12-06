@@ -415,10 +415,12 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
     let splits = SPLITS.swap(0, Ordering::Relaxed);
-    if splits != 0 {
+    let unseen = UNSEEN_WAITS.swap(0, Ordering::Relaxed);
+    if splits != 0 || unseen != 0 {
         tracing::info!(
-            "indirect draw batches opened anew after a compute write per frame: {:.1}",
-            splits as f64 / frames
+            "indirect batches opened anew after a compute write per frame: {:.1}; opened with none open, after a wait for compute writes recorded with no batch open: {:.1}",
+            splits as f64 / frames,
+            unseen as f64 / frames
         );
     }
     let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
@@ -442,8 +444,7 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         })
         .collect();
     tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them; from {} ranges of 1 MiB, the busiest: {}",
-        all as f64 / frames,
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}; from {} ranges of 1 MiB, the busiest: {}",
         all as f64 / frames,
         by.len(),
         top.join("; ")
@@ -454,6 +455,9 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
 struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
+    /// The stages whose buffer writes the pass may have read before they
+    /// were done: those recorded after it, and those recorded before it
+    /// that it did not wait for (the list's `unwaited` when it opened).
     wrote: u8,
 }
 
@@ -517,6 +521,28 @@ static SPLIT_DISPATCHES_OFF: crate::capture::Live = crate::capture::Live::new(
 /// Batches opened anew for a draw record after a compute write
 /// ([`split_after_write`]), since the last line.
 static SPLITS: AtomicU64 = AtomicU64::new(0);
+
+/// Batches opened, with none open, after a wait for compute writes no
+/// batch saw ([`State::batched`]), since the last line.
+static UNSEEN_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Diagnostics: `inplace-alone`: an indirect execution with arguments or
+/// count in place is clamped alone, right before it, after a wait for
+/// every compute write before it, as before upstream's 2773fdf, and not in
+/// a batch.
+#[cfg(feature = "diagnostics")]
+static IN_PLACE_ALONE: crate::capture::Live = crate::capture::Live::new(
+    "inplace-alone",
+    "indirect executions with arguments in place clamped alone",
+);
+
+/// Diagnostics: `batch-wait`: every batch pass waits for every shader
+/// write before it, draws' too ([`State::batched`]).
+#[cfg(feature = "diagnostics")]
+static BATCH_WAIT: crate::capture::Live = crate::capture::Live::new(
+    "batch-wait",
+    "indirect batch passes wait for every shader write before them",
+);
 
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
@@ -591,6 +617,11 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The stages (`crate::waits` bits) that shaders writing buffers were
+    /// recorded in since the list last waited for them: a title barrier
+    /// ([`State::synced`]), a copy placed in the list, or a clamp pass's own
+    /// wait. Kept whether or not a batch is open ([`State::batched`]).
+    unwaited: u8,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -5675,9 +5706,9 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
-        match &mut self.batch {
-            Some(batch) => batch.wrote |= crate::waits::COMPUTE,
-            batch => *batch = None,
+        self.unwaited |= crate::waits::COMPUTE;
+        if let Some(batch) = &mut self.batch {
+            batch.wrote |= crate::waits::COMPUTE;
         }
     }
 
@@ -5687,9 +5718,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            match &mut self.batch {
-                Some(batch) => batch.wrote |= crate::waits::DRAWS,
-                batch => *batch = None,
+            self.unwaited |= crate::waits::DRAWS;
+            if let Some(batch) = &mut self.batch {
+                batch.wrote |= crate::waits::DRAWS;
             }
         }
         if let Some(p) = p
@@ -5699,13 +5730,31 @@ impl State {
         }
     }
 
-    /// A buffer was copied to: what was clamped of it ahead is clamped anew.
+    /// A buffer was copied to, at its place in the list: what was clamped of
+    /// it ahead is clamped anew. The copy waits for everything before it
+    /// (`crate::host::place`'s `wait_for_all`).
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.unwaited = 0;
     }
 
+    /// The list waits here for the buffer writes of `stages`: a batch whose
+    /// pass may have read them before they were done is not used past this
+    /// point. That holds for writes recorded before its pass too, that the
+    /// pass did not wait for (no batch was open to see them): its records
+    /// are those of before the writes.
     pub(crate) fn synced(&mut self, stages: u8) {
+        self.unwaited &= !stages;
+        if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
+            self.batch = None;
+        }
+    }
+
+    /// A title barrier that may wait for no shader write (only moves of
+    /// textures): ends a batch as [`State::synced`] does, and leaves what
+    /// is unwaited as it is.
+    pub(crate) fn barrier_seen(&mut self, stages: u8) {
         if self.batch.as_ref().is_some_and(|b| b.wrote & stages != 0) {
             self.batch = None;
         }
@@ -5748,21 +5797,45 @@ impl State {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
-        // The new batch's pass reads what those shaders wrote: they finish
-        // first (named barriers: `open_batch`'s wait).
-        if split && list.list.precise().is_none() {
+        // The new batch's pass reads, where it is recorded, the records of
+        // every execution it serves. It waits for the compute writes
+        // recorded before it that the list has not waited for, whether or
+        // not a batch was open when they were recorded. Before, with none
+        // open, the pass was recorded with no wait of its own (153 such
+        // passes a frame in a boat scene): where no title barrier came
+        // between, it could read records a dispatch just before it was
+        // still writing (in frame 9486 of that scene: the 1x1x1 dispatch
+        // that writes the arguments at 0xdf35f5740 and, after one more
+        // dispatch, the first indirect dispatch of that host list, which
+        // reads them). And a title barrier after such writes did not end
+        // the batch opened between them and it (its `wrote` did not have
+        // them): executions after the barrier read records clamped before
+        // the writes were done. The wait costs little: the pass is
+        // followed by a wait for every compute shader before it anyway
+        // (`waits::CLAMPED`).
+        let wait = self.unwaited & crate::waits::COMPUTE;
+        #[cfg(feature = "diagnostics")]
+        let wait = if BATCH_WAIT.on() { crate::waits::SHADERS } else { wait };
+        if wait != 0 && !split {
+            UNSEEN_WAITS.fetch_add(1, Ordering::Relaxed);
+        }
+        let precise = list.list.precise().is_some();
+        if wait != 0 && !precise {
             // SAFETY: an open list.
             unsafe { list.list.barriers(&[crate::indirect::uav_barrier()]) };
         }
         let (mut table, scratch) =
-            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), split)?;
+            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        // On a list of states the pass waits for every shader write before
+        // it (`open_batch`).
+        self.unwaited &= if precise { !wait } else { 0 };
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
             scratch: scratch.clone(),
-            wrote: 0,
+            wrote: self.unwaited,
         });
         Some((scratch, at))
     }
@@ -5864,20 +5937,23 @@ impl State {
             return false;
         };
         // Renderer port 1: arguments (or their count) in the title's memory
-        // read in place: clamped alone, right before
-        // their execution, after a wait for every earlier shader write.
+        // read in place: never in a window (clamped ahead, by a pass that
+        // does not wait); in a batch whose pass waits for the compute writes
+        // before it ([`State::batched`]), or alone, after such a wait.
         let in_place = args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place());
         if in_place {
             in_place_indirect(arguments, kind);
         }
         let ordered = in_place;
-        // Alone: no batch at all. Else a batch that a shader writing buffers
-        // was recorded after is not used: a new one is opened here, after it.
         if ordered {
             self.window = None;
         }
+        #[cfg(feature = "diagnostics")]
+        let alone = in_place && IN_PLACE_ALONE.on();
+        #[cfg(not(feature = "diagnostics"))]
+        let alone = false;
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if max == 1 && count.is_none() {
+        let batch = if max == 1 && count.is_none() && !alone {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -5973,6 +6049,13 @@ impl State {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
+                };
+                // The clamp waited for every compute write before it (on a
+                // list of states, for every shader write).
+                self.unwaited &= if list.list.precise().is_some() {
+                    !crate::waits::COMPUTE
+                } else {
+                    0
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;

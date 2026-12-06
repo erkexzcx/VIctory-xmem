@@ -821,9 +821,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        if count > 0 {
-            with_state(this, |_, state| state.synced(crate::waits::SHADERS));
-        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut stack = [UAV_BARRIER; 16];
@@ -859,6 +856,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+        // Every shader write before is waited for only with an unordered
+        // access barrier on every resource (the title's, or this one for
+        // buffers); moves of textures alone end the batches, as before.
+        if count > 0 {
+            let waits_all = buf_uav || barriers.iter().any(|b| b.kind == 2 && b.first.is_null());
+            with_state(this, |_, state| {
+                if waits_all {
+                    state.synced(crate::waits::SHADERS);
+                } else {
+                    state.barrier_seen(crate::waits::SHADERS);
+                }
+            });
         }
         let host: &[Barrier] = if overflow.is_empty() {
             &stack[..len]
