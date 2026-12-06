@@ -16,6 +16,77 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// Whether a file named `hold-residency` is in the capture folder: the page
+/// residency's passes stand still while it is (to compare, in one run, what
+/// the screen shows with and without them).
+pub(crate) fn residency_held() -> bool {
+    folder().is_some_and(|f| f.join("hold-residency").exists())
+}
+
+/// Whether a file named `name` is in the capture folder: a switch the run
+/// flips while it is there (`sticky-off`, `pool-move-off`, `flight-wait`),
+/// to compare in one run what the screen shows with it and without it.
+pub(crate) fn live_switch(name: &str) -> bool {
+    folder().is_some_and(|f| f.join(name).exists())
+}
+
+/// A switch the run flips while the capture folder has a file of its name
+/// ([`live_switch`]), looked for every 512th time it is asked: to compare in
+/// one run what the screen shows with it and without it.
+pub(crate) struct Live {
+    name: &'static str,
+    what: &'static str,
+    on: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicU64,
+}
+
+impl Live {
+    pub(crate) const fn new(name: &'static str, what: &'static str) -> Live {
+        Live {
+            name,
+            what,
+            on: std::sync::atomic::AtomicBool::new(false),
+            asked: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn on(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.asked.fetch_add(1, Relaxed) % 512 == 0 {
+            let on = live_switch(self.name);
+            if self.on.swap(on, Relaxed) != on {
+                tracing::info!(on, "{} (the capture folder's {} file)", self.what, self.name);
+            }
+        }
+        self.on.load(Relaxed)
+    }
+}
+
+/// Whether the capture folder's file `name` was made or touched since this
+/// was last asked about it: once for each touch (`reupload`).
+pub(crate) fn live_trigger(name: &str) -> bool {
+    static SEEN: std::sync::Mutex<Vec<(String, std::time::SystemTime)>> =
+        std::sync::Mutex::new(Vec::new());
+    let Some(at) = folder()
+        .and_then(|f| std::fs::metadata(f.join(name)).ok())
+        .and_then(|m| m.modified().ok())
+    else {
+        return false;
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match seen.iter_mut().find(|(n, _)| n == name) {
+        Some((_, was)) if *was == at => false,
+        Some((_, was)) => {
+            *was = at;
+            true
+        }
+        None => {
+            seen.push((name.to_string(), at));
+            true
+        }
+    }
+}
+
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
@@ -54,7 +125,65 @@ pub(crate) fn listed(n: u64) -> bool {
     let asked = asked != u64::MAX && [3, 6].contains(&n.wrapping_sub(asked));
     named
         || asked
+        || burst(n)
         || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// A file named `burst` in the folder: `<frames> [<0xresource> | <w>x<h>f<format>]..`.
+/// The frames after the one that finds it, so many (64 at most), are listed
+/// one after another: their operations are written, and of their targets
+/// only the ones named there are saved (by the title's resource, as a dump's
+/// name has it, or by kind); none named, none saved. Frames `go` asks for
+/// keep all of theirs. What flickers from one frame to the next shows in
+/// neither of two frames three apart.
+static BURST: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(0),
+];
+/// [`BURST`]'s targets: the resources and the kinds.
+#[allow(clippy::type_complexity)]
+static BURST_TARGETS: std::sync::Mutex<(Vec<usize>, Vec<(u64, u32, u32)>)> =
+    std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+/// Whether frame `n` is one of a burst's ([`BURST`]).
+fn burst(n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    n >= BURST[0].load(Relaxed) && n <= BURST[1].load(Relaxed)
+}
+
+/// Takes the `burst` file, found at the present of `frame`.
+fn burst_asked(frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(file) = folder().map(|f| f.join("burst")) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    if std::fs::remove_file(&file).is_err() {
+        return;
+    }
+    let mut words = text.split_whitespace();
+    let frames = words
+        .next()
+        .and_then(|w| w.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(64);
+    let (resources, kinds) = targets_named(words);
+    tracing::info!(frame, frames, ?resources, ?kinds, "capture burst asked for");
+    *BURST_TARGETS.lock().unwrap_or_else(|e| e.into_inner()) = (resources, kinds);
+    // The end first: no frame is in a burst whose end is still the last one's.
+    BURST[0].store(u64::MAX, Relaxed);
+    BURST[1].store(frame + frames, Relaxed);
+    BURST[0].store(frame + 1, Relaxed);
+}
+
+/// Whether a burst's frame saves title texture `resource`.
+fn burst_saves(resource: crate::object::This) -> bool {
+    let targets = BURST_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    targets.0.contains(&(resource as usize))
+        || !targets.1.is_empty()
+            && crate::resource::texture_kind(resource).is_some_and(|k| targets.1.contains(&k))
 }
 
 /// The frame that found the `go` file ([`listed`]).
@@ -151,6 +280,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         && let Some(folder) = folder()
     {
         crate::pipeline::reload_live_skip(folder);
+        crate::pipeline::reload_live_native_ab(folder);
     }
     if let Some(go) = folder().map(|f| f.join("go"))
         && go.exists()
@@ -159,6 +289,7 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         ASKED.store(frame, Relaxed);
         tracing::info!(frame, "capture asked for: frames {} and {}", frame + 3, frame + 6);
     }
+    burst_asked(frame);
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD
@@ -409,7 +540,14 @@ fn dump_on() -> bool {
 
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    let frame = crate::queue::presented() + 1;
+    if resource.is_null() || !dump_on() || !listed(frame) {
+        return;
+    }
+    // A burst's frame saves the targets named for it alone.
+    let asked = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+    let asked = asked != u64::MAX && [3, 6].contains(&frame.wrapping_sub(asked));
+    if burst(frame) && !asked && !burst_saves(resource) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -491,6 +629,12 @@ struct Trace {
     sent: std::collections::HashMap<usize, u64>,
     bytes: u64,
     read: bool,
+    /// The places were asked for by hand ([`places_asked`]): larger boxes,
+    /// to see what lies around them.
+    by_hand: bool,
+    /// The textures to follow, if a file named `probe` says (resources and
+    /// kinds, as a burst names them): none named, all.
+    only: (Vec<usize>, Vec<(u64, u32, u32)>),
 }
 
 #[cfg(feature = "diagnostics")]
@@ -516,6 +660,63 @@ pub(crate) fn traced_now() -> bool {
     first != u64::MAX && (crate::queue::presented() + 1).wrapping_sub(first) <= 1
 }
 
+/// Places to follow asked for by hand: a file named `place` in the capture
+/// folder, one `x y` a line (fractions of the screen, 0..1; four at most).
+/// With it the trace follows those places, hot or not (what is wrong there
+/// is no bright texel: a stale block, a hole).
+#[cfg(feature = "diagnostics")]
+fn places_asked() -> Vec<(f32, f32)> {
+    let Some(text) = folder().and_then(|f| std::fs::read_to_string(f.join("place")).ok()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().map(str::parse::<f32>);
+            match (words.next(), words.next()) {
+                (Some(Ok(x)), Some(Ok(y))) if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) => {
+                    Some((x, y))
+                }
+                _ => None,
+            }
+        })
+        .take(4)
+        .collect()
+}
+
+/// The textures a by-hand trace follows: a file named `probe` in the
+/// capture folder, resources (`0x..`) and kinds (`<w>x<h>f<format>`); none
+/// named, every one.
+#[cfg(feature = "diagnostics")]
+fn probe_only() -> (Vec<usize>, Vec<(u64, u32, u32)>) {
+    let Some(text) = folder().and_then(|f| std::fs::read_to_string(f.join("probe")).ok()) else {
+        return (Vec::new(), Vec::new());
+    };
+    targets_named(text.split_whitespace())
+}
+
+/// Resources (`0x..`) and kinds (`<w>x<h>f<format>`) named by `words`.
+fn targets_named<'a>(words: impl Iterator<Item = &'a str>) -> (Vec<usize>, Vec<(u64, u32, u32)>) {
+    let (mut resources, mut kinds) = (Vec::new(), Vec::new());
+    for word in words {
+        if let Some(hex) = word.strip_prefix("0x") {
+            if let Ok(at) = usize::from_str_radix(hex, 16) {
+                resources.push(at);
+            }
+        } else if let Some((size, format)) = word.split_once('f')
+            && let Some((w, h)) = size.split_once('x')
+            && let (Ok(w), Ok(h), Ok(format)) = (w.parse(), h.parse(), format.parse())
+        {
+            kinds.push((w, h, format));
+        }
+    }
+    (resources, kinds)
+}
+
+/// Traces read and done with: their buffers are kept, as lists recorded in
+/// their frames may still copy into them.
+#[cfg(feature = "diagnostics")]
+static TRACES_DONE: std::sync::Mutex<Vec<Trace>> = std::sync::Mutex::new(Vec::new());
+
 /// At the dump of the third frame after `go`: where the main picture
 /// (`i`'s, if it is) holds what is no number or stands far above the rest
 /// is traced in the sixth and seventh.
@@ -524,31 +725,54 @@ fn probe_arm(frame: u64, i: usize, resource: crate::object::This, f: &D3D12_SUBR
     use std::sync::atomic::Ordering::Relaxed;
     let hot = std::mem::take(&mut *HOT.lock().unwrap_or_else(|e| e.into_inner()));
     let asked = ASKED.load(Relaxed);
-    if hot.is_empty()
-        || asked == u64::MAX
+    if asked == u64::MAX
         || frame.wrapping_sub(asked) != 3
         || !matches!(f.Format.0, 9 | 10 | 26)
         || f.Width < 1280
     {
         return;
     }
-    let mut trace = TRACE.lock().unwrap_or_else(|e| e.into_inner());
-    let trace = trace.get_or_insert_with(Trace::default);
-    for (x, y) in hot {
-        let place = (
-            (x as f32 + PROBE_BOX.0 as f32 / 2.0) / f.Width as f32,
-            (y as f32 + PROBE_BOX.1 as f32 / 2.0) / f.Height as f32,
-        );
-        if trace.places.len() >= 2
-            || trace
-                .places
-                .iter()
-                .any(|p| (p.0 - place.0).abs() < 0.06 && (p.1 - place.1).abs() < 0.08)
-        {
-            continue;
+    let by_hand = places_asked();
+    if hot.is_empty() && by_hand.is_empty() {
+        return;
+    }
+    let mut guard = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    // A trace read is done with: the next `go` begins another.
+    if guard.as_ref().is_some_and(|t| t.read)
+        && TRACED.load(Relaxed) != asked + 6
+        && let Some(done) = guard.take()
+    {
+        TRACES_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
+    }
+    let trace = guard.get_or_insert_with(Trace::default);
+    if trace.read {
+        return;
+    }
+    if !by_hand.is_empty() {
+        if trace.places.is_empty() {
+            tracing::info!(places = ?by_hand, "trace: places asked for by hand followed through the frame");
+            trace.places = by_hand;
+            trace.by_hand = true;
+            trace.only = probe_only();
+            tracing::info!(only = ?trace.only, "trace: textures followed");
         }
-        tracing::info!(target = i, ?resource, x, y, ?place, "trace: a place followed through the frame");
-        trace.places.push(place);
+    } else {
+        for (x, y) in hot {
+            let place = (
+                (x as f32 + PROBE_BOX.0 as f32 / 2.0) / f.Width as f32,
+                (y as f32 + PROBE_BOX.1 as f32 / 2.0) / f.Height as f32,
+            );
+            if trace.places.len() >= 2
+                || trace
+                    .places
+                    .iter()
+                    .any(|p| (p.0 - place.0).abs() < 0.06 && (p.1 - place.1).abs() < 0.08)
+            {
+                continue;
+            }
+            tracing::info!(target = i, ?resource, x, y, ?place, "trace: a place followed through the frame");
+            trace.places.push(place);
+        }
     }
     if !trace.places.is_empty() {
         TRACED.store(asked + 6, Relaxed);
@@ -600,6 +824,14 @@ fn probes_of(trace: &mut Trace, resource: usize) -> Vec<usize> {
         return known.clone();
     }
     let mut made = Vec::new();
+    let (only, kinds) = &trace.only;
+    if (!only.is_empty() || !kinds.is_empty())
+        && !only.contains(&resource)
+        && !crate::resource::texture_kind(resource as crate::object::This).is_some_and(|k| kinds.contains(&k))
+    {
+        trace.of.insert(resource, made.clone());
+        return made;
+    }
     let texture = crate::resource::host_made(resource as crate::object::This);
     let host = crate::host::host();
     if let (Some(texture), Some(host)) = (texture, host) {
@@ -607,11 +839,16 @@ fn probes_of(trace: &mut Trace, resource: usize) -> Vec<usize> {
         let d = unsafe { texture.GetDesc() };
         let texel: u32 = match d.Format.0 {
             1 | 2 => 16,
-            9 | 10 | 15 | 16 => 8,
-            26 | 33 | 34 | 39 | 41 => 4,
-            53 | 54 => 2,
+            9 | 10 | 11 | 15 | 16 => 8,
+            // (24 packed tens, 27-29 and 87 bytes, 42 and 43 words the
+            // title packs light into, 67 the same read as light.)
+            24 | 26 | 27 | 28 | 29 | 33 | 34 | 39 | 40 | 41 | 42 | 43 | 67 | 87 => 4,
+            48..=57 => 2,
+            61 | 62 => 1,
             _ => 0,
         };
+        // (A depth texture of one plane is copied as its plane's texels.)
+        let one_plane = matches!(d.Format.0, 39 | 40 | 53 | 55);
         let (w, h) = (d.Width as u32, d.Height);
         let shaped = h > 0 && (w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.03;
         if texel != 0
@@ -619,7 +856,7 @@ fn probes_of(trace: &mut Trace, resource: usize) -> Vec<usize> {
             && w >= 60
             && d.SampleDesc.Count == 1
             && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            && !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            && (one_plane || !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         {
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             // SAFETY: a description of a live texture; one output.
@@ -628,7 +865,14 @@ fn probes_of(trace: &mut Trace, resource: usize) -> Vec<usize> {
                     .GetCopyableFootprints(&d, 0, 1, 0, Some(&mut footprint), None, None, None);
             }
             let main = matches!(d.Format.0, 9 | 10) && w >= 1280;
-            let (bw, bh) = (PROBE_BOX.0.min(w), if main { PROBE_BOX.1 } else { 16 }.min(h));
+            // (By hand: 128 by 48 texels of a picture as large as the
+            // screen's, and the same part of the screen of a half-sized one.)
+            let (wide, high) = match (trace.by_hand, w >= 1280) {
+                (true, true) => (128, 48),
+                (true, false) => (64, 24),
+                (false, _) => (PROBE_BOX.0, if main { PROBE_BOX.1 } else { 16 }),
+            };
+            let (bw, bh) = (wide.min(w), high.min(h));
             let slots: usize = if main { 1024 } else { 384 };
             let pitch = (bw * texel).next_multiple_of(256);
             let slot_bytes = u64::from(pitch * bh).next_multiple_of(512);
@@ -779,6 +1023,118 @@ pub(crate) fn trace(list: &crate::host::HostList, written: &[usize], read: &[usi
     }
 }
 
+/// Bytes of buffers copied out during the traced frames, where the lists
+/// stand when they are asked ([`trace_bytes`]): what an indirect execution's
+/// arguments held on the card at that point, not what the CPU sees later.
+#[cfg(feature = "diagnostics")]
+struct Bytes {
+    buffer: ID3D12Resource,
+    taken: Vec<String>,
+}
+
+// SAFETY: a free-threaded interface pointer.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for Bytes {}
+
+#[cfg(feature = "diagnostics")]
+static BYTES: std::sync::Mutex<Option<Bytes>> = std::sync::Mutex::new(None);
+#[cfg(feature = "diagnostics")]
+static BYTES_DONE: std::sync::Mutex<Vec<Bytes>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+const BYTES_SLOT: u64 = 64;
+#[cfg(feature = "diagnostics")]
+const BYTES_SLOTS: usize = 32768;
+
+/// In the traced frames: `len` bytes (64 at most) of `from` at `offset` are
+/// copied out where `list` stands now, and named `what` in the trace's
+/// `trace-<frame>-bytes.txt`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn trace_bytes(
+    list: &crate::host::HostList,
+    from: &ID3D12Resource,
+    offset: u64,
+    len: u64,
+    what: impl FnOnce() -> String,
+) {
+    if !traced_now() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut guard = BYTES.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let Some(buffer) = read_back_buffer(&host.device, BYTES_SLOT * BYTES_SLOTS as u64) else {
+            return;
+        };
+        *guard = Some(Bytes {
+            buffer,
+            taken: Vec::new(),
+        });
+    }
+    let Some(bytes) = guard.as_mut() else { return };
+    if bytes.taken.len() >= BYTES_SLOTS {
+        return;
+    }
+    // SAFETY: a live buffer.
+    let width = unsafe { from.GetDesc() }.Width;
+    if offset >= width {
+        return;
+    }
+    let len = len.min(BYTES_SLOT).min(width - offset);
+    let slot = bytes.taken.len();
+    // SAFETY: an open list, two live buffers, a range inside each.
+    unsafe {
+        list.list
+            .CopyBufferRegion(&bytes.buffer, slot as u64 * BYTES_SLOT, from, offset, len);
+    }
+    bytes.taken.push(format!("{len} {}", what()));
+    drop(guard);
+    op(std::ptr::from_ref(list) as usize, || format!("BYTES {slot}"));
+}
+
+/// With the trace's boxes: the bytes copied out go to `trace-<first>-bytes.txt`,
+/// a line each: the slot, what it is, its 32-bit words.
+#[cfg(feature = "diagnostics")]
+fn trace_bytes_read(first: u64) {
+    let Some(folder) = folder() else { return };
+    let Some(bytes) = BYTES.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let mut text = String::new();
+    let mut data = std::ptr::null_mut();
+    // SAFETY: every submission has run; the mapping spans the buffer.
+    unsafe {
+        if bytes.buffer.Map(0, None, Some(&mut data)).is_ok() {
+            let all = std::slice::from_raw_parts(
+                data.cast::<u8>(),
+                bytes.taken.len() * BYTES_SLOT as usize,
+            );
+            for (slot, what) in bytes.taken.iter().enumerate() {
+                let len: usize = what
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                let at = slot * BYTES_SLOT as usize;
+                let words: Vec<String> = all[at..at + len]
+                    .chunks(4)
+                    .map(|w| {
+                        let mut four = [0u8; 4];
+                        four[..w.len()].copy_from_slice(w);
+                        format!("{:#x}", u32::from_le_bytes(four))
+                    })
+                    .collect();
+                text.push_str(&format!("{slot} {what}: {}\n", words.join(" ")));
+            }
+            bytes.buffer.Unmap(0, None);
+        }
+    }
+    let _ = std::fs::write(folder.join(format!("trace-{first}-bytes.txt")), text);
+    // Lists recorded in the traced frames and not sent yet still copy into it.
+    BYTES_DONE.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+}
+
 /// The host lists `lists` go to the card now, in this order.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn sent(lists: impl Iterator<Item = usize>) {
@@ -834,7 +1190,7 @@ pub(crate) fn trace_read(frame: u64) {
                 continue;
             }
             let all = std::slice::from_raw_parts(data.cast::<u8>(), bytes);
-            let _ = std::fs::write(folder.join(format!("trace-probe-{index}.bin")), all);
+            let _ = std::fs::write(folder.join(format!("trace-{first}-probe-{index}.bin")), all);
             p.buffer.Unmap(0, None);
         }
         text.push_str(&format!(
@@ -865,7 +1221,8 @@ pub(crate) fn trace_read(frame: u64) {
             });
         }
     }
-    let _ = std::fs::write(folder.join("trace-probe.txt"), text);
+    let _ = std::fs::write(folder.join(format!("trace-{first}-probe.txt")), text);
+    trace_bytes_read(first);
     let boxes = trace.probes.len();
     let megabytes = trace.bytes >> 20;
     drop(guard);

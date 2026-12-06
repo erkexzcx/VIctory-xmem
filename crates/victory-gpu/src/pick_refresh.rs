@@ -26,14 +26,25 @@ static STARTED_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// Whether the switch is on; read and logged once.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_PICK_REFRESH_AHEAD");
         tracing::info!(
             on,
             "pick-time texture refresh ahead (VICTORY_PICK_REFRESH_AHEAD)"
         );
         on
-    })
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        static OFF: crate::capture::Live = crate::capture::Live::new(
+            "pick-refresh-off",
+            "VICTORY_PICK_REFRESH_AHEAD turned off",
+        );
+        if on && OFF.on() {
+            return false;
+        }
+    }
+    on
 }
 
 struct Pool {

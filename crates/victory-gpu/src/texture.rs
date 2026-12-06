@@ -151,6 +151,29 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
+/// Diagnostics: every staging buffer forgets what it was detiled from, so
+/// the next list that samples its texture detiles and uploads all its
+/// levels again from what the memory holds then. Returns how many.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn forget_staged_hashes() -> usize {
+    let all: Vec<Arc<Staging>> = {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    };
+    for staging in &all {
+        let mut last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.hash = None;
+        last.print = 0;
+        for level in &mut last.levels {
+            level.hash = None;
+            level.version = 0;
+        }
+    }
+    all.len()
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -2659,7 +2682,54 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// `Memory::land` asks it before it reads a header all the same: a read of a
 /// page gone by then gives zeros, which is no structure (see there).
 pub(crate) fn gpu_mapped(at: *const u8, len: usize) -> bool {
-    (crate::um::resident(at as usize, len)) || committed(at, len)
+    if crate::um::resident(at as usize, len) {
+        #[cfg(feature = "diagnostics")]
+        resident_check(at as usize, len, "gpu mapped");
+        return true;
+    }
+    committed(at, len)
+}
+
+/// Diagnostics: the card's marks (`crate::um::resident`) said all of
+/// `[start, start + len)` is there; whether the runtime's own records of
+/// what is mapped agree. One ask in eight is looked at.
+#[cfg(feature = "diagnostics")]
+fn resident_check(start: usize, len: usize, asker: &'static str) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU64 = AtomicU64::new(0);
+    if !ASKED.fetch_add(1, Relaxed).is_multiple_of(8) || len == 0 {
+        return;
+    }
+    let lazy = crate::um::lazy::there(start, len);
+    let shown = crate::inplace::shown_bytes(start, len);
+    let holds = crate::um::holds(start, len);
+    if lazy != Some(false) && shown.is_none_or(|s| s >= len as u64) && holds {
+        return;
+    }
+    let n = WRONG.fetch_add(1, Relaxed);
+    if n < 48 || n.is_power_of_two() {
+        let mut kinds = [0u32; 4];
+        for page in (start & !0xffff..start + len).step_by(64 << 10) {
+            kinds[match crate::um::lazy::state(page) {
+                crate::um::lazy::Kind::Plain => 0,
+                crate::um::lazy::Kind::Pending => 1,
+                crate::um::lazy::Kind::Real => 2,
+                crate::um::lazy::Kind::Hole => 3,
+            }] += 1;
+        }
+        tracing::warn!(
+            asker,
+            at = format_args!("{start:#x}"),
+            len,
+            ?lazy,
+            ?shown,
+            holds,
+            plain_pending_real_hole = ?kinds,
+            times = n + 1,
+            "texture: the card's marks say all of this memory is mapped, the runtime's records do not"
+        );
+    }
 }
 
 #[track_caller]
@@ -2769,6 +2839,8 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     let start = at as usize;
     let end = start.saturating_add(len);
     if crate::um::resident(start, len) {
+        #[cfg(feature = "diagnostics")]
+        resident_check(start, len, "mapped bytes");
         return len as u64;
     }
     // Streamed textures lie in views of physical pages, of which the runtime

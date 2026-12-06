@@ -1602,6 +1602,19 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            let boxes: Vec<String> = rects
+                .unwrap_or_default()
+                .iter()
+                .map(|r: &windows::Win32::Foundation::RECT| format!("[{} {} {} {}]", r.left, r.top, r.right, r.bottom))
+                .collect();
+            format!(
+                "clear depth {:?} flags {flags} to {depth} stencil {stencil} rects {count} {}",
+                record.resource,
+                boxes.join(" ")
+            )
+        });
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -1613,6 +1626,8 @@ extern "system" fn clear_dsv(
                 rects,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        crate::capture::trace(list, &[record.resource as usize], &[], "after-clear");
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -2285,6 +2300,18 @@ impl ValueWait {
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+            #[cfg(feature = "diagnostics")]
+            {
+                static UNREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = UNREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 16 || n.is_power_of_two() {
+                    tracing::warn!(
+                        address = format_args!("{:#x}", self.address),
+                        times = n + 1,
+                        "a wait for a memory value counts as met: the memory could not be read"
+                    );
+                }
+            }
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))

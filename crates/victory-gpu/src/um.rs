@@ -9,6 +9,8 @@ use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::Placed;
 
+#[cfg(feature = "diagnostics")]
+mod audit;
 mod cpu_reservation;
 pub mod lazy;
 pub(crate) mod residency;

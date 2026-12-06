@@ -276,6 +276,49 @@ pub fn state(at: usize) -> Kind {
     kind(entry(at))
 }
 
+/// Diagnostics: the table's bits of the page of `at` (`BOUND` 1, `REAL` 2,
+/// `HELD` 8, `EAGER` 16, `SEEN` 32, `KEPT` 64, `ZAPPED` 128).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bits(at: usize) -> u64 {
+    entry(at) & 0xff
+}
+
+/// Diagnostics: the first page number from `page` on that is bound and not
+/// eager, and the run of such pages that follows it in the same pool,
+/// consecutive there too (at most `most`); `None` past the last.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn next_bound(mut page: usize, most: usize) -> Option<(usize, usize)> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pages_per_cell = CELL >> 16;
+    while page < PAGES {
+        if !marked(page << 16) {
+            page = (page / pages_per_cell + 1) * pages_per_cell;
+            continue;
+        }
+        let e = TABLE[page].load(Ordering::Acquire);
+        if e & (BOUND | EAGER) == BOUND {
+            let pool = (e >> POOL) & (POOLS as u64 - 1);
+            let index = e >> INDEX;
+            let mut n = 1;
+            while n < most && page + n < PAGES {
+                let next = TABLE[page + n].load(Ordering::Acquire);
+                if next & (BOUND | EAGER) != BOUND
+                    || (next >> POOL) & (POOLS as u64 - 1) != pool
+                    || next >> INDEX != index + n as u64
+                {
+                    break;
+                }
+                n += 1;
+            }
+            return Some((page, n));
+        }
+        page += 1;
+    }
+    None
+}
+
 pub(crate) fn pending(at: usize) -> bool {
     state(at) == Kind::Pending
 }

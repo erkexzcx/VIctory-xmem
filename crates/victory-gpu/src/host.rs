@@ -3197,7 +3197,7 @@ pub(crate) const JOINS: (usize, usize) = (8, 48);
 /// where it could clobber an alias.)
 fn parts_in_one_call() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let asked = crate::switch::on("VICTORY_PARTS_ONE_CALL");
         let on = asked && crate::waits::precise();
         if asked {
@@ -3208,7 +3208,18 @@ fn parts_in_one_call() -> bool {
             );
         }
         on
-    })
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        static OFF: crate::capture::Live = crate::capture::Live::new(
+            "parts-one-call-off",
+            "VICTORY_PARTS_ONE_CALL turned off: joined parts go to the queue in calls of their own",
+        );
+        if on && OFF.on() {
+            return false;
+        }
+    }
+    on
 }
 
 /// Since the last frame-rate line, of submissions sent ahead: calls to the
@@ -3220,6 +3231,28 @@ static PART_CALLS: [std::sync::atomic::AtomicU64; 3] =
 const CALLS_MADE: usize = 0;
 const CALLS_CUTS: usize = 1;
 const CALLS_BEHIND: usize = 2;
+
+/// Diagnostics: whether the capture folder holds a `flight-wait` file: then
+/// a list of ours that waits for everything sent before stands in front of
+/// each submission sent ahead, as one between joined parts does
+/// ([`parts_in_one`](Host::parts_in_one)). Asked every 32nd submission.
+#[cfg(feature = "diagnostics")]
+fn flight_wait_now() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    static ON: AtomicBool = AtomicBool::new(false);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 32 == 0 {
+        let on = crate::capture::live_switch("flight-wait");
+        if ON.swap(on, Ordering::Relaxed) != on {
+            tracing::info!(
+                on,
+                "submissions sent ahead: a wait for everything sent before in front of each \
+                 (the capture folder's flight-wait file)"
+            );
+        }
+    }
+    ON.load(Ordering::Relaxed)
+}
 
 /// Where, in `len` lists cut into parts at `cuts` (the first list of each
 /// part after the first, in order), a wait for everything before goes when
@@ -4785,9 +4818,17 @@ impl Host {
                 .iter()
                 .filter_map(|&n| firsts.get(n).copied())
                 .collect();
-            let inside = barriers_at(lists.len(), &cuts);
+            #[allow(unused_mut)]
+            let mut inside = barriers_at(lists.len(), &cuts);
             PART_CALLS[CALLS_CUTS].fetch_add(inside.len() as u64, Ordering::Relaxed);
-            let lists = if !inside.is_empty() && parts_in_one_call() {
+            #[cfg(feature = "diagnostics")]
+            let front = flight_wait_now() && !lists.is_empty();
+            #[cfg(not(feature = "diagnostics"))]
+            let front = false;
+            if front {
+                inside.insert(0, 0);
+            }
+            let lists = if !inside.is_empty() && (parts_in_one_call() || front) {
                 self.parts_in_one(lists, &inside, &mut pooled)
             } else {
                 Err(lists)

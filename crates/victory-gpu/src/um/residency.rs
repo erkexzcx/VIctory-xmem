@@ -91,6 +91,34 @@ fn sticky() -> bool {
     })
 }
 
+/// [`sticky`] turned off for now by the capture folder (diagnostics builds,
+/// `crate::capture::live_switch`).
+static STICKY_OFF: AtomicBool = AtomicBool::new(false);
+
+/// [`sticky`]'s gate, cool-down and cap, each turned off for now by its
+/// file in the capture folder (diagnostics builds): `sticky-gate-off`,
+/// `sticky-cool-off`, `sticky-cap-off`.
+fn sticky_parts(sticky: bool) -> (bool, bool, bool) {
+    #[cfg(feature = "diagnostics")]
+    {
+        static WAS: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        let mut on = [sticky; 3];
+        for (k, name) in ["sticky-gate-off", "sticky-cool-off", "sticky-cap-off"]
+            .into_iter()
+            .enumerate()
+        {
+            let off = crate::capture::live_switch(name);
+            if WAS[k].swap(off, Ordering::Relaxed) != off {
+                tracing::info!(off, "page residency: {name} turned by the capture folder");
+            }
+            on[k] = sticky && !off;
+        }
+        (on[0], on[1], on[2])
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    (sticky, sticky, sticky)
+}
+
 /// [`sticky`]: touch-demotions a pass.
 const STICKY_DOWN_MOST: usize = 64;
 /// [`sticky`]: a page a touch brought down stays down so long.
@@ -125,6 +153,16 @@ fn gate_for(gated: bool, ups: u64, backs: u64) -> bool {
 /// Without it a pass is one kick.
 fn kick_split() -> usize {
     static PAGES: OnceLock<usize> = OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    {
+        static OFF: crate::capture::Live = crate::capture::Live::new(
+            "kick-split-off",
+            "page residency: VICTORY_KICK_SPLIT turned off",
+        );
+        if OFF.on() {
+            return 0;
+        }
+    }
     *PAGES.get_or_init(|| {
         let pages = std::env::var("VICTORY_KICK_SPLIT")
             .ok()
@@ -406,6 +444,21 @@ fn forward(page: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// Diagnostics: the pool and index of the page of title memory at `at`, its
+/// flags (`ON_CARD` 1, `RETIRED` 2, `CROWDED` 4, `TOUCHED` 8, strikes in
+/// the high four bits) and its age.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn page_state(at: usize) -> Option<(usize, usize, u8, u8)> {
+    let (id, index) = forward(at >> 16)?;
+    let paged = pool(id).filter(|p| index < p.pages())?;
+    Some((
+        id,
+        index,
+        paged.flags[index].load(Ordering::Relaxed),
+        paged.age[index].load(Ordering::Relaxed),
+    ))
+}
+
 pub(super) fn takes(id: usize, bytes: u64) -> bool {
     id < MOST_POOLS && bytes.div_ceil(K64 as u64) <= 0xff_ffff
 }
@@ -448,6 +501,8 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
     pools[id] = Some(paged);
     drop(pools);
     if !ACTIVE.swap(true, Ordering::AcqRel) {
+        #[cfg(feature = "diagnostics")]
+        super::audit::start();
         let spawned = std::thread::Builder::new()
             .name("page residency".into())
             .spawn(govern);
@@ -810,6 +865,21 @@ fn govern() {
 }
 
 fn tick(ticks: u64, budget: &mut usize) {
+    #[cfg(feature = "diagnostics")]
+    {
+        static HELD: AtomicBool = AtomicBool::new(false);
+        let held = crate::capture::residency_held();
+        if HELD.swap(held, Ordering::Relaxed) != held {
+            tracing::info!(held, "page residency: passes held by the capture folder's hold-residency file");
+        }
+        if held {
+            return;
+        }
+        let off = crate::capture::live_switch("sticky-off");
+        if STICKY_OFF.swap(off, Ordering::Relaxed) != off {
+            tracing::info!(off, "page residency: the sticky policy turned off by the capture folder's sticky-off file");
+        }
+    }
     let pools = POOLS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let active = || {
         pools
@@ -899,7 +969,8 @@ fn tick(ticks: u64, budget: &mut usize) {
     let pass = ticks.is_multiple_of(wave());
     let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
-    let sticky = sticky();
+    let sticky = sticky() && !STICKY_OFF.load(Ordering::Relaxed);
+    let (gate_on, cool_on, cap_on) = sticky_parts(sticky);
     let now_ms = crate::host::now_ms() + 1;
     let sticky_decay = ticks.is_multiple_of((STICKY_DECAY_MS / TICK.as_millis() as u64).max(1));
     let mut probes: Vec<Move> = Vec::new();
@@ -914,7 +985,7 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
         }
         // [`sticky`]'s gate: only the pool's probes go up.
-        let gated = sticky && !combined && {
+        let gated = gate_on && !combined && {
             let was = paged.gated.load(Ordering::Relaxed);
             let now = gate_for(
                 was,
@@ -1052,7 +1123,7 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
             // [`sticky`]: a page a touch brought down waits out its
             // cool-down (wall time; its probation counts candidate ticks).
-            if sticky {
+            if cool_on {
                 let down = paged.down_at[index].load(Ordering::Relaxed);
                 if down != 0 && now_ms.saturating_sub(down) < STICKY_COOL_MS {
                     if pass {
@@ -1103,10 +1174,10 @@ fn tick(ticks: u64, budget: &mut usize) {
         let mut all = usize::MAX;
         // [`sticky`]: at most `STICKY_DOWN_MOST` a pass, the oldest first;
         // the rest stay marked (and on the card) for the next.
-        let most = if sticky { STICKY_DOWN_MOST } else { DOWN_MOST };
+        let most = if cap_on { STICKY_DOWN_MOST } else { DOWN_MOST };
         let touched = reached.len() as u64;
         let pages = planned(reached, most, false, DOWN_TOUCHED, &mut all);
-        if sticky {
+        if cap_on {
             STICKY_CAPPED.fetch_add(touched.saturating_sub(pages), Ordering::Relaxed);
         }
         freed += pages * K64 as u64;

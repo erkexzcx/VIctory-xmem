@@ -144,6 +144,16 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len) != 0 }
 }
 
+/// Diagnostics: [`copy`] of the bytes at the very addresses given, not
+/// those of the windows of lazily bound pages there.
+///
+/// # Safety
+/// As [`copy`].
+#[cfg(feature = "diagnostics")]
+pub(crate) unsafe fn copy_direct(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    unsafe { victory_safe_copy(dst, src, len) != 0 }
+}
+
 unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use crate::um::lazy::{Piece, read_through, refused, run, wrote_through};
     let mut done = 0;

@@ -1561,7 +1561,7 @@ static ALIAS_BACK: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 #[cfg(windows)]
 fn alias_back_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_ALIAS_BACK");
         if on {
             tracing::info!(
@@ -1569,7 +1569,16 @@ fn alias_back_on() -> bool {
             );
         }
         on
-    })
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        static OFF: crate::capture::Live =
+            crate::capture::Live::new("alias-back-off", "VICTORY_ALIAS_BACK turned off");
+        if on && OFF.on() {
+            return false;
+        }
+    }
+    on
 }
 
 #[cfg(windows)]
@@ -2554,6 +2563,22 @@ fn pool_move_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1"))
 }
 
+/// [`pool_move_on`] turned off for now by the capture folder's
+/// `pool-move-off` file (diagnostics builds).
+fn pool_move_off_now() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let off = crate::capture::live_switch("pool-move-off");
+        if WAS.swap(off, std::sync::atomic::Ordering::Relaxed) != off {
+            tracing::info!(off, "texture pool: moves turned off by the capture folder's pool-move-off file");
+        }
+        off
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    false
+}
+
 fn pool_move_bytes() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
@@ -2897,6 +2922,7 @@ pub(crate) fn let_go_idle() {
         // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
         // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
         if pool_move_on()
+            && !pool_move_off_now()
             && (!open || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
         {
             let waited: Vec<usize> = (0..blocks.len())
@@ -4015,7 +4041,18 @@ pub(crate) fn placed_copied() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_COPIED"))
+    let on = *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_COPIED"));
+    #[cfg(feature = "diagnostics")]
+    {
+        static OFF: crate::capture::Live = crate::capture::Live::new(
+            "placed-copied-off",
+            "VICTORY_PLACED_COPIED turned off",
+        );
+        if on && OFF.on() {
+            return false;
+        }
+    }
+    on
 }
 
 /// A test's choice for [`placed_copied`]: 0 the switch, 1 off, 2 on.

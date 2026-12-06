@@ -491,7 +491,7 @@ fn splits_after(kind: u32, wrote: u8) -> bool {
 /// dispatches in the lists (`VICTORY_BVH_BUILDER=0` ran at full speed).
 fn split_dispatches() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let on = crate::switch::on("VICTORY_INDIRECT_SPLIT_DISPATCHES");
         if on {
             tracing::info!(
@@ -499,8 +499,20 @@ fn split_dispatches() -> bool {
             );
         }
         on
-    })
+    });
+    #[cfg(feature = "diagnostics")]
+    if on && SPLIT_DISPATCHES_OFF.on() {
+        return false;
+    }
+    on
 }
+
+/// Diagnostics: `split-dispatches-off`: [`split_dispatches`] off.
+#[cfg(feature = "diagnostics")]
+static SPLIT_DISPATCHES_OFF: crate::capture::Live = crate::capture::Live::new(
+    "split-dispatches-off",
+    "VICTORY_INDIRECT_SPLIT_DISPATCHES turned off",
+);
 
 /// Batches opened anew for a draw record after a compute write
 /// ([`split_after_write`]), since the last line.
@@ -4920,6 +4932,9 @@ impl State {
         let (mut written, mut read) = (Vec::new(), Vec::new());
         if !compute {
             written.extend(self.targets.iter().copied());
+            if self.depth != 0 && self.depth_state != DEPTH_READ {
+                written.push(self.depth);
+            }
         }
         let Some(p) = self.draw_pipeline() else {
             return (written, read);
@@ -5984,6 +5999,17 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // The trace: what the arguments hold on the card here, as the title
+        // left them and as clamped.
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::traced_now() {
+            crate::capture::trace_bytes(list, &args.buffer, offset, 20, || {
+                format!("in place kind {kind} at {arguments:#x}")
+            });
+            crate::capture::trace_bytes(list, &bounded, at, 20, || {
+                format!("clamped kind {kind} at {arguments:#x}")
+            });
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

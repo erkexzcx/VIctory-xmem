@@ -456,6 +456,50 @@ pub(crate) fn read(src: usize, dst: *mut u8, len: usize) -> bool {
     true
 }
 
+/// Diagnostics: what the card sees at title address `src`, `len` bytes (at
+/// most one piece): a copy of the card's from the mirror, whether or not
+/// reads go by such copies here, uncounted and without asking the card to
+/// be shown the pages. False if it cannot.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_by_card(src: usize, dst: *mut u8, len: usize) -> bool {
+    if len == 0 || len > PIECE {
+        return false;
+    }
+    let Some(host) = crate::host::made_host() else {
+        return false;
+    };
+    let Some(queue) = queue(&host.device) else {
+        return false;
+    };
+    let Some((mirror, offset)) = crate::um::mirror_over(src as u64, len as u64) else {
+        return false;
+    };
+    READER.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if cell.is_none() {
+            *cell = Reader::new(host);
+        }
+        let Some(reader) = cell.as_ref() else {
+            return false;
+        };
+        match reader.copy(queue, &mirror, offset, len) {
+            Ok(()) => {
+                // SAFETY: `len` bytes of the mapped buffer the copy just
+                // filled, into the caller's `len` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(reader.data, dst, len) };
+                true
+            }
+            Err(late) => {
+                if late {
+                    std::mem::forget(mirror);
+                    std::mem::forget(cell.take());
+                }
+                false
+            }
+        }
+    })
+}
+
 /// [`read`]'s copies, each into `dst` once it ended.
 /// `Err(true)`: one was sent and did not end in time.
 fn pieces(

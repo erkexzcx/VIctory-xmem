@@ -416,6 +416,14 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     {
         return native_graphics(desc as usize, key, _iid, out);
     }
+    // `VICTORY_NATIVE_AB=1`: the call fails, as without native compute, and
+    // the title's regular version of the program, made next, keeps this one
+    // beside it for a live A/B (`pipeline::native_ab_on`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if SLOT == 0x218 && crate::pipeline::native_ab_on() {
+        crate::pipeline::native_next(native_compute(desc as usize));
+        return E_NOTIMPL;
+    }
     #[cfg(windows)]
     if SLOT == 0x218 && native_compute_on() && calls <= native_compute_max() {
         if let Some((a, b)) = std::env::var("VICTORY_NATIVE_COMPUTE_LOG")

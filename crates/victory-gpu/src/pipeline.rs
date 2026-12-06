@@ -450,8 +450,25 @@ struct Pipeline {
     builder: bool,
     #[cfg(windows)]
     native: Option<Box<NativeGraphics>>,
+    /// Diagnostics (`VICTORY_NATIVE_AB=1`): the title's own version of
+    /// this compute program, the one device method 0x218 describes, which
+    /// a dispatch runs in its place while the capture folder's `native-ab`
+    /// file names it ([`native_ab_selected`]).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    native_ab: Option<Box<NativeAb>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// The 0x218 version of a compute program and its host pipeline, made on
+/// its first selected dispatch.
+#[cfg(all(windows, feature = "diagnostics"))]
+struct NativeAb {
+    shader: Arc<Shader>,
+    host: Arc<make::Pending>,
+    /// Whether both versions run the same thread groups (checked once: a
+    /// pair that does not is not the same program).
+    same_groups: OnceLock<bool>,
+}
 
 #[cfg(windows)]
 struct NativeGraphics {
@@ -514,7 +531,171 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
     if this.is_null() {
         return None;
     }
-    make::ready_for_dispatch(&pipeline(this).host)
+    let p = pipeline(this);
+    #[cfg(feature = "diagnostics")]
+    if let Some(ab) = &p.native_ab
+        && let [base] = p.shaders.as_slice()
+        && native_ab_selected(&base.hash, &ab.shader.hash)
+        && let Some(made) = native_ab_ready(base, ab)
+    {
+        return Some(made);
+    }
+    make::ready_for_dispatch(&p.host)
+}
+
+/// Whether `VICTORY_NATIVE_AB=1`: each failed 0x218 call keeps its
+/// program's native version for the regular creation the title makes next
+/// on that thread, and dispatches can run either ([`native_ab_selected`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn native_ab_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_AB").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+thread_local! {
+    static NATIVE_NEXT: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// At a 0x218 call that fails: its program's native container, for the
+/// title's next pipeline creation on this thread (its regular version).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn native_next(container: Option<Vec<u8>>) {
+    NATIVE_NEXT.with(|n| *n.borrow_mut() = container);
+}
+
+/// The native version kept for the pipeline of `shaders` being created
+/// now, if the 0x218 call just before it on this thread left one. Any
+/// creation takes what was left, so a version cannot reach a later one.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn native_ab_for(shaders: &[Arc<Shader>]) -> Option<Box<NativeAb>> {
+    let container = NATIVE_NEXT.with(|n| n.borrow_mut().take())?;
+    let [base] = shaders else {
+        return None;
+    };
+    if base.stage != "compute" {
+        return None;
+    }
+    let native = shader("compute", &container);
+    note_native_pair(&base.hash, &native.hash);
+    Some(Box::new(NativeAb {
+        host: Arc::new(make::Pending::new(vec![native.clone()], None)),
+        shader: native,
+        same_groups: OnceLock::new(),
+    }))
+}
+
+/// Appends `base native` to the capture folder's `native-ab-pairs.txt`
+/// (emptied at the first pair of a run).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn note_native_pair(base: &str, native: &str) {
+    use std::io::Write;
+    static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(n, base, native, "native A/B: a program and its 0x218 version");
+    }
+    let Some(folder) = crate::capture::folder() else {
+        return;
+    };
+    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if file.is_none() {
+        *file = std::fs::File::create(folder.join("native-ab-pairs.txt")).ok();
+    }
+    if let Some(f) = file.as_mut() {
+        let _ = writeln!(f, "{base} {native}");
+    }
+}
+
+/// The native version's host pipeline, if both versions run the same
+/// thread groups and it is made (or made within the frame's budget).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn native_ab_ready<'a>(base: &Shader, ab: &'a NativeAb) -> Option<&'a host::HostPipeline> {
+    let same = *ab.same_groups.get_or_init(|| {
+        let groups = |s: &Shader| s.translated().map(|t| t.threads);
+        let (b, n) = (groups(base), groups(&ab.shader));
+        let same = b.is_some() && b == n;
+        if !same {
+            tracing::warn!(
+                base = %base.hash,
+                native = %ab.shader.hash,
+                ?b,
+                ?n,
+                "native A/B: the pair does not run the same thread groups; the regular version runs"
+            );
+        }
+        same
+    });
+    if !same {
+        return None;
+    }
+    make::ready_for_dispatch(&ab.host)
+}
+
+/// What the capture folder's `native-ab` file selects: `all`, shader
+/// hashes (either version's), and `-hash` to leave one out.
+#[cfg(all(windows, feature = "diagnostics"))]
+#[derive(Default, PartialEq)]
+struct NativeAbLive {
+    all: bool,
+    take: Vec<String>,
+    leave: Vec<String>,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static NATIVE_AB_LIVE: std::sync::RwLock<NativeAbLive> = std::sync::RwLock::new(NativeAbLive {
+    all: false,
+    take: Vec::new(),
+    leave: Vec::new(),
+});
+
+/// Reads the capture folder's `native-ab` file into [`NATIVE_AB_LIVE`]:
+/// words `all`, `<hash>`, `-<hash>`; `#` starts a comment.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn reload_live_native_ab(folder: &std::path::Path) {
+    if !native_ab_on() {
+        return;
+    }
+    let text = std::fs::read_to_string(folder.join("native-ab")).unwrap_or_default();
+    let mut live = NativeAbLive::default();
+    for word in text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .flat_map(str::split_whitespace)
+    {
+        let (leave, hash) = match word.strip_prefix('-') {
+            Some(h) => (true, h),
+            None => (false, word),
+        };
+        if hash == "all" && !leave {
+            live.all = true;
+        } else if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let hash = hash.to_ascii_lowercase();
+            if leave {
+                live.leave.push(hash);
+            } else {
+                live.take.push(hash);
+            }
+        }
+    }
+    let mut now = NATIVE_AB_LIVE.write().unwrap_or_else(|e| e.into_inner());
+    if *now != live {
+        tracing::info!(
+            all = live.all,
+            take = live.take.len(),
+            leave = live.leave.len(),
+            "native A/B: the native versions run for"
+        );
+        *now = live;
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn native_ab_selected(base: &str, native: &str) -> bool {
+    let live = NATIVE_AB_LIVE.read().unwrap_or_else(|e| e.into_inner());
+    let named = |list: &[String]| list.iter().any(|h| h == base || h == native);
+    !named(&live.leave) && (live.all || named(&live.take))
 }
 
 #[cfg(windows)]
@@ -546,6 +727,8 @@ pub(crate) fn create_native_graphics(
             fixed_triangle,
             variants: OnceLock::new(),
         })),
+        #[cfg(feature = "diagnostics")]
+        native_ab: None,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -801,6 +984,8 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         native: None,
+        #[cfg(all(windows, feature = "diagnostics"))]
+        native_ab: native_ab_on().then(|| native_ab_for(&shaders)).flatten(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -867,6 +1052,8 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         host: Arc::new(make::Pending::without_host()),
         builder: false,
         native: None,
+        #[cfg(feature = "diagnostics")]
+        native_ab: None,
         shaders: Vec::new(),
         bound: std::sync::atomic::AtomicBool::new(false),
     });

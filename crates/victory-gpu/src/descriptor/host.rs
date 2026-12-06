@@ -2411,6 +2411,34 @@ impl HostHeap {
             }
             ready += slots.len();
         }
+        // Diagnostics: the capture folder's `reupload` file touched makes
+        // every slot of a placed texture due at once, as if its view had
+        // been written again: each is uploaded anew from what its memory
+        // holds now.
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::live_trigger("reupload") {
+            let mut slots: Vec<u32> = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                placed.by_slot.keys().copied().collect()
+            };
+            slots.sort_unstable();
+            let all = slots.len();
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &slots {
+                textures.changed(slot, frame, frame);
+            }
+            drop(textures);
+            let staged = crate::texture::forget_staged_hashes();
+            tracing::warn!(
+                slots = slots.len(),
+                tabled = all - slots.len(),
+                staged,
+                frame,
+                "texture pass: every slot of a placed texture made due, and every staging buffer to be detiled again, by the capture folder's reupload file"
+            );
+            ready += slots.len();
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return ready;
